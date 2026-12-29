@@ -111,6 +111,38 @@ enum TestDataGuard {
     }
 }
 
+/// Yap's own files, read whole only when they are no larger than they should be. Links are
+/// followed: people keep their settings in a dotfiles folder.
+enum BoundedFile {
+    /// Looks at the size before anything is read, so a file that is far too large costs nothing.
+    static func read(_ url: URL, maxBytes: Int) -> NoFollowFile.Contents {
+        // Non-blocking, so a pipe left under the name cannot hang the caller.
+        let file = open(url.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
+        guard file >= 0 else { return errno == ENOENT ? .missing : .failed }
+        defer { close(file) }
+        return NoFollowFile.read(file, maxBytes: maxBytes)
+    }
+
+    /// How large the plain file at `url` is. Nil when there is none, or it cannot be looked at.
+    static func size(of url: URL) -> Int64? {
+        var info = stat()
+        guard stat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return nil }
+        return info.st_size
+    }
+
+    /// Gives the file at `url` a second name beside it, without reading it, so that replacing it
+    /// loses nothing. It keeps its own name until then: one that is gone for a moment, or for good
+    /// after a failed write, would pass for one that never was. Nil when that is not possible.
+    static func keepBeside(_ url: URL) -> URL? {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyyMMdd-HHmmss"
+        let name = "\(url.lastPathComponent).unreadable-\(formatter.string(from: Date()))-\(UUID().uuidString.prefix(4))"
+        let aside = url.deletingLastPathComponent().appendingPathComponent(name)
+        return linkat(AT_FDCWD, url.path, AT_FDCWD, aside.path, AT_SYMLINK_FOLLOW) == 0 ? aside : nil
+    }
+}
+
 /// Pipe drains that can never spin on EOF.
 ///
 /// A `FileHandle.readabilityHandler` that keeps reading `availableData` after the writer
@@ -660,8 +692,9 @@ struct Config: Codable, Equatable {
         ambientAgentContext = decode(
             Bool.self, forKey: .ambientAgentContext, default: ambientAgentContext)
         ambientExcludedApps = decode([String].self, forKey: .ambientExcludedApps, default: ambientExcludedApps)
-        ambientEncryptWithSecureEnclave = decode(
-            Bool.self, forKey: .ambientEncryptWithSecureEnclave, default: ambientEncryptWithSecureEnclave)
+        // Privacy Lock: one that is there and is not plainly `false` is on, as `JournalCLI` has it.
+        ambientEncryptWithSecureEnclave = c.contains(.ambientEncryptWithSecureEnclave)
+            && (try? c.decode(Bool.self, forKey: .ambientEncryptWithSecureEnclave)) != false
         traceEnabled = decode(Bool.self, forKey: .traceEnabled, default: false)
         tracePlaces = decode(Bool.self, forKey: .tracePlaces, default: false)
         traceNeighborhoodNames = decode(Bool.self, forKey: .traceNeighborhoodNames, default: false)
@@ -719,11 +752,57 @@ struct Config: Codable, Equatable {
         sendApps.contains("*") || bundleID.map(sendApps.contains) == true
     }
 
-    /// Updates one key in the config file, keeping everything else as the user wrote it.
+    /// A normal config is a few KB. One larger than this is never read.
+    static let maxFileBytes = 4 * 1024 * 1024
+
+    private enum SavedFile {
+        case missing
+        case object([String: Any])
+        /// Read, and not a JSON object.
+        case damaged
+        /// Too large, not a file, or not ours to read: what it says is not known.
+        case unreadable
+    }
+
+    private static func savedFile(at url: URL) -> SavedFile {
+        switch BoundedFile.read(url, maxBytes: maxFileBytes) {
+        case .missing: return .missing
+        case .refused, .failed: return .unreadable
+        case .data(let data):
+            guard var object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return .damaged }
+            // Of two values for one key only one is left here, and it may be the one that unlocks.
+            if !StrictJSON.hasOneReading(data) { object[CodingKeys.ambientEncryptWithSecureEnclave.stringValue] = true }
+            return .object(object)
+        }
+    }
+
+    /// Keeps a settings file that cannot be used under another name as well, so that a new one can
+    /// take its place. False: it must not be written over.
+    private static func keepUnusable(_ url: URL) -> Bool {
+        guard let kept = BoundedFile.keepBeside(url) else {
+            Log.info("config: \(url.lastPathComponent) cannot be used, nor kept under another name; nothing was saved")
+            return false
+        }
+        Log.info("config: kept the settings file that could not be used as \(kept.lastPathComponent)")
+        return true
+    }
+
+    /// Updates one key in the config file, keeping everything else as the user wrote it. A file
+    /// that cannot be read is left alone: one key in its place would say that nothing is locked.
     static func persist(_ key: String, _ value: Any, to url: URL = Paths.config) {
         try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let existing = (try? Data(contentsOf: url)).flatMap { try? JSONSerialization.jsonObject(with: $0) }
-        var object = existing as? [String: Any] ?? [:]
+        var object: [String: Any] = [:]
+        switch savedFile(at: url) {
+        case .missing: break
+        case .object(let saved): object = saved
+        case .damaged:
+            guard keepUnusable(url) else { return }
+            // Whether it was locked is not known any more, so it is.
+            object[CodingKeys.ambientEncryptWithSecureEnclave.stringValue] = true
+        case .unreadable:
+            Log.info("config: \(url.lastPathComponent) is unreadable or too large; \"\(key)\" was not saved")
+            return
+        }
         object[key] = value
         writeJSONDictionary(object, to: url)
     }
@@ -743,10 +822,7 @@ struct Config: Codable, Equatable {
     ) -> String? {
         guard !defaults.bool(forKey: defaultLocalPolishMigrationKey) else { return nil }
         defaults.set(true, forKey: defaultLocalPolishMigrationKey)
-        guard FileManager.default.fileExists(atPath: url.path),
-              let data = try? Data(contentsOf: url),
-              var object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-        else { return nil }
+        guard case .object(var object) = savedFile(at: url) else { return nil }
 
         let oldPolish = (object["localPolish"] as? Bool) ?? false
         let oldModel = object["model"] as? String
@@ -788,10 +864,7 @@ struct Config: Codable, Equatable {
     ) -> Bool {
         guard !defaults.bool(forKey: defaultEnhancementsMigrationKey) else { return false }
         defaults.set(true, forKey: defaultEnhancementsMigrationKey)
-        guard FileManager.default.fileExists(atPath: url.path),
-              let data = try? Data(contentsOf: url),
-              var object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-        else { return false }
+        guard case .object(var object) = savedFile(at: url) else { return false }
         var changed = false
         if (object["meetingEmotionHeatmap"] as? Bool) != true {
             object["meetingEmotionHeatmap"] = true
@@ -808,10 +881,15 @@ struct Config: Codable, Equatable {
     }
 
     /// Writes the config atomically to `url`, preserving any unknown keys already present on disk.
+    /// A file there that cannot be used is kept under another name first.
     func save(to url: URL = Paths.config) {
         try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let existing = (try? Data(contentsOf: url)).flatMap { try? JSONSerialization.jsonObject(with: $0) }
-        var object = existing as? [String: Any] ?? [:]
+        var object: [String: Any] = [:]
+        switch Self.savedFile(at: url) {
+        case .missing: break
+        case .object(let saved): object = saved
+        case .damaged, .unreadable: guard Self.keepUnusable(url) else { return }
+        }
         if let encoded = try? JSONEncoder().encode(self),
             let dict = try? JSONSerialization.jsonObject(with: encoded) as? [String: Any]
         {
@@ -838,21 +916,41 @@ struct Config: Codable, Equatable {
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
     }
 
+    /// The saved settings, or the defaults on a Mac that has none. A file that is there and cannot
+    /// be used gives the defaults with Privacy Lock on, whatever it may have said, and stays as it is.
+    /// So does the lock of one that can be read in two ways. (Privacy Mute is not kept in this file.)
     static func load(from url: URL = Paths.config) -> Config {
-        guard let data = try? Data(contentsOf: url) else { return Config() }
-        do {
-            return try JSONDecoder().decode(Config.self, from: data)
-        } catch {
-            Log.info("config: could not parse \(url.path) (\(error.localizedDescription)); using defaults")
-            return Config()
+        let data: Data
+        switch BoundedFile.read(url, maxBytes: maxFileBytes) {
+        case .missing: return Config()
+        case .data(let found): data = found
+        case .refused, .failed:
+            Log.info("config: \(url.path) is unreadable or over \(maxFileBytes / 1_048_576) MB; using defaults with Privacy Lock on")
+            return lockedDefaults
         }
+        do {
+            var config = try JSONDecoder().decode(Config.self, from: data)
+            if !config.ambientEncryptWithSecureEnclave, !StrictJSON.hasOneReading(data) {
+                Log.info("config: \(url.path) can be read in more than one way; Privacy Lock is on")
+                config.ambientEncryptWithSecureEnclave = true
+            }
+            return config
+        } catch {
+            Log.info("config: could not parse \(url.path) (\(error.localizedDescription)); using defaults with Privacy Lock on")
+            return lockedDefaults
+        }
+    }
+
+    private static var lockedDefaults: Config {
+        var config = Config()
+        config.ambientEncryptWithSecureEnclave = true
+        return config
     }
 
     /// Why no dictation may be timed from its start to its send. `nil` when it may.
     ///
-    /// `load` answers with the defaults for a file, or a switch, that is missing or damaged, and
-    /// those have Ambient unlocked. That is not good enough here: the file has to say, in so
-    /// many words, that Ambient is unlocked and that history is on. One that has the same key
+    /// `load` answers with the defaults for a file, or a switch, that is missing, and those have
+    /// Ambient unlocked. That is not good enough here: the file has to say, in so many words, that Ambient is unlocked and that history is on. One that has the same key
     /// twice does not: which of the two counts depends on who reads it.
     ///
     /// Privacy Mute is kept by the running app, which is asked separately, and Yap writes none of
@@ -883,7 +981,7 @@ struct Config: Codable, Equatable {
                 isMuted = muted || hasEnd
             }
         }
-        guard let data = try? Data(contentsOf: url), StrictJSON.hasOneReading(data),
+        guard case .data(let data) = BoundedFile.read(url, maxBytes: maxFileBytes), StrictJSON.hasOneReading(data),
               let saved = try? JSONDecoder().decode(Switches.self, from: data)
         else {
             return "alo's settings file is missing, damaged or incomplete, so it does not say whether "
@@ -1070,6 +1168,44 @@ enum History {
     private static let timestampLock = NSLock()
     private static let timestampFormatter = ISO8601DateFormatter()
 
+    /// No change that rewrites the whole file is made to one larger than this: well over a hundred
+    /// thousand dictations. Such a file is still added to, and its newest entries are still read.
+    static let maxRewriteBytes = 64 * 1024 * 1024
+    private static let newline = UInt8(ascii: "\n")
+
+    /// The lines of the file, none when there is no file yet. Nil when it is there and cannot be
+    /// read, is too large or is not text: then nothing may be written in its place.
+    private static func lines(of url: URL, for change: StaticString) -> [Data]? {
+        let reason: String
+        switch BoundedFile.read(url, maxBytes: maxRewriteBytes) {
+        case .missing: return []
+        case .data(let data):
+            // Parts of `data`, not copies.
+            if String(data: data, encoding: .utf8) != nil { return data.split(separator: newline) }
+            reason = "is damaged"
+        case .refused: reason = "is over \(maxRewriteBytes / 1_048_576) MB or not a file"
+        case .failed: reason = "cannot be read"
+        }
+        Log.info("history: \(url.lastPathComponent) \(reason); left as it is (\(change))")
+        return nil
+    }
+
+    private static func rewrite(_ lines: [Data], to url: URL) -> Bool {
+        var out = Data(capacity: lines.reduce(0) { $0 + $1.count + 1 })
+        for line in lines {
+            out.append(line)
+            out.append(newline)
+        }
+        do {
+            try out.write(to: url, options: .atomic)
+        } catch {
+            Log.info("history: could not save \(url.lastPathComponent) (code \((error as NSError).code))")
+            return false
+        }
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        return true
+    }
+
     /// The most recent dictations, newest first.
     static func recent(_ limit: Int, from url: URL = Paths.history) -> [String] {
         entries(limit: limit, from: url).map(\.text)
@@ -1079,18 +1215,15 @@ enum History {
     /// of the JSONL file so opening the menu or Settings stays fast even after thousands of takes.
     static func entries(limit: Int? = nil, from url: URL = Paths.history) -> [HistoryEntry] {
         ioQueue.sync {
-            let rawLines: [String]
+            let rawLines: [Data]
             if let limit {
                 guard limit > 0 else { return [] }
-                rawLines = readTailLines(limit: limit, from: url)
+                rawLines = readTailLines(limit: limit, from: url).map { Data($0.utf8) }
             } else {
-                guard let contents = try? String(contentsOf: url, encoding: .utf8) else { return [] }
-                rawLines = contents.split(separator: "\n").map(String.init)
+                rawLines = lines(of: url, for: "read") ?? []
             }
             let decoder = JSONDecoder()
-            return rawLines.reversed().compactMap { line in
-                try? decoder.decode(HistoryEntry.self, from: Data(line.utf8))
-            }
+            return rawLines.reversed().compactMap { try? decoder.decode(HistoryEntry.self, from: $0) }
         }
     }
 
@@ -1108,20 +1241,20 @@ enum History {
 
         let chunkSize: UInt64 = 64 * 1024
         var offset = fileSize
-        var buffer = Data()
+        // Newest first, joined once at the end.
+        var chunks: [Data] = []
         var newlineCount = 0
 
-        while offset > 0 && newlineCount <= limit {
+        while offset > 0 && newlineCount <= limit && fileSize - offset < UInt64(maxRewriteBytes) {
             let toRead = min(chunkSize, offset)
             offset -= toRead
             guard (try? handle.seek(toOffset: offset)) != nil,
                 let chunk = try? handle.read(upToCount: Int(toRead)), !chunk.isEmpty
             else { break }
             newlineCount += chunk.reduce(0) { $0 + ($1 == 0x0A ? 1 : 0) }
-            var combined = chunk
-            combined.append(buffer)
-            buffer = combined
+            chunks.append(chunk)
         }
+        var buffer = Data(chunks.reversed().joined())
 
         // If we started mid-file, drop the potentially truncated first partial line.
         if offset > 0, let firstNewline = buffer.firstIndex(of: 0x0A) {
@@ -1145,22 +1278,19 @@ enum History {
     /// Deletes a single matching dictation entry from `history.jsonl`, and its audio clip.
     static func delete(_ entry: HistoryEntry, at url: URL = Paths.history) {
         let clip: String? = ioQueue.sync {
-            guard let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+            guard var lines = lines(of: url, for: "delete") else { return nil }
             let decoder = JSONDecoder()
             var removed: HistoryEntry?
-            let kept = text.split(separator: "\n", omittingEmptySubsequences: true).filter { line in
-                if removed != nil { return true }
-                if let decoded = try? decoder.decode(HistoryEntry.self, from: Data(line.utf8)),
-                   decoded.at == entry.at && decoded.text == entry.text
-                {
-                    removed = decoded
-                    return false
-                }
+            let index = lines.firstIndex { line in
+                guard let decoded = try? decoder.decode(HistoryEntry.self, from: line),
+                      decoded.at == entry.at && decoded.text == entry.text
+                else { return false }
+                removed = decoded
                 return true
             }
-            guard let removed else { return nil }
-            let out = kept.isEmpty ? "" : kept.joined(separator: "\n") + "\n"
-            guard (try? Data(out.utf8).write(to: url, options: .atomic)) != nil else { return nil }
+            guard let index, let removed else { return nil }
+            lines.remove(at: index)
+            guard rewrite(lines, to: url) else { return nil }
             // The clip named on disk, not the one in the caller's copy of the entry.
             return removed.audioFile
         }
@@ -1173,10 +1303,9 @@ enum History {
     /// AAC fell back to WAV, or none when the clip could not be written.
     static func setAudioFile(_ file: String?, at timestamp: String, text: String, in url: URL = Paths.history) {
         ioQueue.sync {
-            guard let contents = try? String(contentsOf: url, encoding: .utf8) else { return }
-            var lines = contents.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
+            guard var lines = lines(of: url, for: "audio file") else { return }
             for i in stride(from: lines.count - 1, through: 0, by: -1) {
-                guard var obj = (try? JSONSerialization.jsonObject(with: Data(lines[i].utf8))) as? [String: Any],
+                guard var obj = (try? JSONSerialization.jsonObject(with: lines[i])) as? [String: Any],
                       obj["at"] as? String == timestamp,
                       obj["text"] as? String == text
                 else { continue }
@@ -1185,11 +1314,9 @@ enum History {
                 } else {
                     obj.removeValue(forKey: "audioFile")
                 }
-                guard let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]),
-                      let serialized = String(data: data, encoding: .utf8)
-                else { return }
-                lines[i] = serialized
-                try? Data((lines.joined(separator: "\n") + "\n").utf8).write(to: url, options: .atomic)
+                guard let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]) else { return }
+                lines[i] = data
+                _ = rewrite(lines, to: url)
                 return
             }
         }
@@ -1219,11 +1346,9 @@ enum History {
     ) {
         guard emotion != nil || speaker != nil || isYou != nil else { return }
         ioQueue.sync {
-            guard let contents = try? String(contentsOf: url, encoding: .utf8) else { return }
-            var lines = contents.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
-            var updated = false
+            guard var lines = lines(of: url, for: "tags") else { return }
             for i in stride(from: lines.count - 1, through: 0, by: -1) {
-                guard var obj = (try? JSONSerialization.jsonObject(with: Data(lines[i].utf8))) as? [String: Any],
+                guard var obj = (try? JSONSerialization.jsonObject(with: lines[i])) as? [String: Any],
                       obj["at"] as? String == timestamp,
                       obj["text"] as? String == text
                 else { continue }
@@ -1231,58 +1356,53 @@ enum History {
                 if let score { obj["emotionScore"] = (score * 1000).rounded() / 1000 }
                 if let speaker { obj["speaker"] = speaker }
                 if let isYou { obj["isYou"] = isYou }
-                if let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]),
-                   let serialized = String(data: data, encoding: .utf8)
-                {
-                    lines[i] = serialized
-                    updated = true
-                }
-                break
+                guard let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]) else { return }
+                lines[i] = data
+                _ = rewrite(lines, to: url)
+                return
             }
-            guard updated else { return }
-            let out = lines.joined(separator: "\n") + "\n"
-            try? Data(out.utf8).write(to: url, options: .atomic)
         }
         tellSearch(url)
     }
 
     /// Adds dictations that arrived from a paired device, each at its place in time. Entries whose
     /// `syncId` is already in the file are skipped, so importing the same batch twice changes
-    /// nothing. Returns how many were added.
+    /// nothing. Returns how many were added: none when the file is there and cannot be read, which
+    /// leaves it as it was.
     @discardableResult
     static func importSynced(_ incoming: [HistoryEntry], to url: URL = Paths.history) -> Int {
         let candidates = incoming.filter { $0.syncId?.isEmpty == false }
         guard !candidates.isEmpty else { return 0 }
         defer { tellSearch(url) }
         return ioQueue.sync {
-            let contents = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
-            var lines = contents.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
+            guard var lines = lines(of: url, for: "sync") else { return 0 }
             let decoder = JSONDecoder()
             var known = Set<String>()
-            for line in lines where line.contains("\"syncId\"") {
-                if let id = (try? decoder.decode(HistoryEntry.self, from: Data(line.utf8)))?.syncId {
+            let syncKey = Data("\"syncId\"".utf8)
+            for line in lines where line.range(of: syncKey) != nil {
+                if let id = (try? decoder.decode(HistoryEntry.self, from: line))?.syncId {
                     known.insert(id.lowercased())
                 }
             }
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.sortedKeys]
-            var fresh: [(at: String, line: String)] = []
+            var fresh: [(at: String, line: Data)] = []
             for entry in candidates {
                 guard let id = entry.syncId?.lowercased(), known.insert(id).inserted,
-                      let data = try? encoder.encode(entry), let line = String(data: data, encoding: .utf8)
+                      let line = try? encoder.encode(entry)
                 else { continue }
                 fresh.append((entry.at, line))
             }
             guard !fresh.isEmpty else { return 0 }
             fresh.sort { $0.at < $1.at }
 
-            func timestamp(_ line: String) -> String {
-                (try? decoder.decode(HistoryEntry.self, from: Data(line.utf8)))?.at ?? ""
+            func timestamp(_ line: Data) -> String {
+                (try? decoder.decode(HistoryEntry.self, from: line))?.at ?? ""
             }
             if let last = lines.last, fresh[0].at < timestamp(last) {
                 // Something older than the newest line: merge by time, existing lines first on ties.
                 let existing = lines.map { (at: timestamp($0), line: $0) }
-                var merged: [String] = []
+                var merged: [Data] = []
                 merged.reserveCapacity(existing.count + fresh.count)
                 var next = 0
                 for item in existing {
@@ -1298,10 +1418,7 @@ enum History {
                 lines.append(contentsOf: fresh.map(\.line))
             }
             try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            let out = lines.joined(separator: "\n") + "\n"
-            guard (try? Data(out.utf8).write(to: url, options: .atomic)) != nil else { return 0 }
-            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
-            return fresh.count
+            return rewrite(lines, to: url) ? fresh.count : 0
         }
     }
 
@@ -1378,14 +1495,23 @@ enum History {
         guard var data = try? JSONSerialization.data(withJSONObject: entry, options: [.sortedKeys]) else { return at }
         data.append(0x0A)
         ioQueue.sync {
-            if let handle = try? FileHandle(forWritingTo: url) {
-                defer { try? handle.close() }
-                _ = try? handle.seekToEnd()
-                try? handle.write(contentsOf: data)
-            } else {
+            // Only ever added to: a file that cannot be opened just now is not one to start over.
+            func openToAppend() -> Int32 { open(url.path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0o600) }
+            var file = openToAppend()
+            if file < 0, errno == ENOENT {
                 try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try? data.write(to: url)
-                try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+                file = openToAppend()
+            }
+            guard file >= 0 else {
+                Log.info("history: a dictation could not be added to \(url.lastPathComponent) (errno \(errno))")
+                return
+            }
+            let handle = FileHandle(fileDescriptor: file, closeOnDealloc: true)
+            defer { try? handle.close() }
+            do {
+                try handle.write(contentsOf: data)
+            } catch {
+                Log.info("history: a dictation could not be added to \(url.lastPathComponent) (code \((error as NSError).code))")
             }
         }
         tellSearch(url)

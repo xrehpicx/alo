@@ -243,6 +243,8 @@ enum AmbientTimelineStore {
     static let quietGapThreshold: TimeInterval = 5 * 60
     static let cueRetentionDays = 30
     static let maxCues = 600
+    /// `maxCues` of them are about 200 KB. A file larger than this is not one Yap wrote.
+    static let maxCueFileBytes = 8 * 1024 * 1024
     private static let iso = ISO8601DateFormatter()
 
     static var cuesURL: URL {
@@ -257,11 +259,46 @@ enum AmbientTimelineStore {
     private static let cueLock = NSRecursiveLock()
 
     static func loadCues(from url: URL = cuesURL) -> [AmbientTimelineCue] {
+        usableCues(at: url) ?? []
+    }
+
+    /// Where a `cues.json` that cannot be used is kept: one at a time, and no longer than its cues
+    /// would have been. What is in it cannot be told, so anything forgotten takes all of it along.
+    static func unreadableCuesURL(for url: URL) -> URL {
+        url.deletingPathExtension().appendingPathExtension("unreadable.json")
+    }
+
+    /// The cues, none when there is no file or it could not be used and was set aside. Nil when such
+    /// a file is still in place, and must not be written over.
+    private static func usableCues(at url: URL) -> [AmbientTimelineCue]? {
         cueLock.lock(); defer { cueLock.unlock() }
-        guard let data = try? Data(contentsOf: url) else { return [] }
-        let dec = JSONDecoder()
-        dec.dateDecodingStrategy = .iso8601
-        return (try? dec.decode([AmbientTimelineCue].self, from: data)) ?? []
+        switch BoundedFile.read(url, maxBytes: maxCueFileBytes) {
+        case .missing: return []
+        case .data(let data):
+            let dec = JSONDecoder()
+            dec.dateDecodingStrategy = .iso8601
+            if let cues = try? dec.decode([AmbientTimelineCue].self, from: data) { return cues }
+        case .refused, .failed: break
+        }
+        guard !TestDataGuard.refusesToTouch(url), rename(url.path, unreadableCuesURL(for: url).path) == 0 else {
+            Log.info("ambient: the cues file cannot be used or set aside")
+            return nil
+        }
+        Log.info("ambient: set aside a cues file that is damaged, unreadable or too large")
+        return []
+    }
+
+    /// Removes the cues that were set aside, or only those last written before `cutoff`.
+    private static func dropUnreadableCues(for url: URL, before cutoff: Date? = nil) {
+        let aside = unreadableCuesURL(for: url)
+        var info = stat()
+        guard lstat(aside.path, &info) == 0, !TestDataGuard.refusesToTouch(aside) else { return }
+        if let cutoff, Double(info.st_mtimespec.tv_sec) >= cutoff.timeIntervalSince1970 { return }
+        do {
+            try FileManager.default.removeItem(at: aside)
+        } catch {
+            Log.info("ambient: could not remove the cues that were set aside (code \((error as NSError).code))")
+        }
     }
 
     static func saveCues(_ cues: [AmbientTimelineCue], to url: URL = cuesURL) {
@@ -283,7 +320,7 @@ enum AmbientTimelineStore {
         in url: URL = cuesURL
     ) -> [AmbientTimelineCue] {
         cueLock.lock(); defer { cueLock.unlock() }
-        var cues = loadCues(from: url)
+        guard var cues = usableCues(at: url) else { return [] }
         // Whole seconds so the ISO-8601 file round-trips exactly.
         let at = Date(timeIntervalSince1970: event.at.timeIntervalSince1970.rounded(.down))
         let cue = AmbientTimelineCue(
@@ -301,6 +338,7 @@ enum AmbientTimelineStore {
         cues.insert(cue, at: 0)
         let cutoff = now.addingTimeInterval(-Double(cueRetentionDays) * 86_400)
         cues.removeAll { $0.at < cutoff }
+        dropUnreadableCues(for: url, before: cutoff)
         if cues.count > maxCues { cues = Array(cues.prefix(maxCues)) }
         saveCues(cues, to: url)
         return cues
@@ -316,6 +354,7 @@ enum AmbientTimelineStore {
     ) -> [AmbientTimelineCue] {
         cueLock.lock(); defer { cueLock.unlock() }
         var cues = loadCues(from: url)
+        if !sessionIds.isEmpty || cutoff != nil || span != nil { dropUnreadableCues(for: url) }
         let before = cues.count
         cues.removeAll { cue in
             if let sid = cue.sessionId, sessionIds.contains(sid) { return true }

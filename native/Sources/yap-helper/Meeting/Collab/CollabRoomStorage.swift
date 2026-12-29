@@ -31,7 +31,12 @@ final class CollabPeerTrackWriter {
     private var writtenRangesByEpoch: [UInt32: [Range<Int64>]] = [:]
     /// Highest sample index (exclusive) written for the latest epoch; `nil` before the first frame.
     private(set) var writtenThrough: Int64?
+    /// Every chunk closed so far, whether or not the manifest has it yet.
     private(set) var closedRecords: [MeetingChunkRecord] = []
+    /// Closed chunks the manifest does not have yet, oldest first: tried again at every close.
+    private var unrecorded: [MeetingChunkRecord] = []
+    /// Those of them with a sidecar on disk, by file name.
+    private var sidecars: Set<String> = []
 
     init?(sessionDirectory: URL, deviceId: String, channel: MeetingChannel, sessionSecondsForPeerNanos: @escaping (UInt64) -> Double) {
         guard let peerDir = MeetingStore.peerDirectory(sessionDirectory: sessionDirectory, peerId: deviceId) else { return nil }
@@ -44,6 +49,8 @@ final class CollabPeerTrackWriter {
             .compactMap { MeetingCollabSessionLayout.safeChunkFilename($0) }
             .compactMap { Int($0.dropLast(4)) }
         nextChunkIndex = (existing.max() ?? -1) + 1
+        // What an earlier writer for this session could not record.
+        Self.recoverUnrecordedChunks(in: sessionDirectory)
     }
 
     private func uncoveredSubranges(of range: Range<Int64>, epoch: UInt32) -> [Range<Int64>] {
@@ -86,7 +93,9 @@ final class CollabPeerTrackWriter {
         }
     }
 
-    private func closeChunk(_ chunk: inout OpenChunk?) throws {
+    /// The audio is safe once the file is closed, so a manifest that cannot be written does not
+    /// make this fail: the record is kept, also beside the WAV, until it can be.
+    private func closeChunk(_ chunk: inout OpenChunk?) {
         guard let c = chunk else { return }
         chunk = nil
         let frames = c.file.framesWritten
@@ -100,8 +109,125 @@ final class CollabPeerTrackWriter {
             channel: channel, index: c.index, filename: name, startSampleIndex: c.start, frameCount: frames,
             sampleRate: Double(CollabRoomConstants.sampleRate), anchors: c.anchors, peerId: deviceId,
             trackEpoch: Int(c.epoch))
-        try MeetingStore.appendManifestEvent(.peerChunk(record), in: sessionDirectory)
         closedRecords.append(record)
+        unrecorded.append(record)
+        _ = recordClosedChunks()
+    }
+
+    /// Adds what is missing to the manifest. Returns why it could not, or nil when nothing is missing.
+    private func recordClosedChunks() -> Error? {
+        Self.recordLock.lock()
+        defer { Self.recordLock.unlock() }
+        while let record = unrecorded.first {
+            let sidecar = Self.sidecarName(for: record.filename)
+            let hadSidecar = sidecars.contains(record.filename)
+            // Gone: `recoverUnrecordedChunks` has recorded this one.
+            if !hadSidecar || FileManager.default.fileExists(atPath: directory.appendingPathComponent(sidecar).path) {
+                do {
+                    try Self.appendRecord(record, in: sessionDirectory)
+                } catch {
+                    for left in unrecorded where !sidecars.contains(left.filename) { leaveSidecar(for: left, because: error) }
+                    return error
+                }
+                if hadSidecar { try? SessionFolder(directory).remove(sidecar) }
+            }
+            sidecars.remove(record.filename)
+            unrecorded.removeFirst()
+        }
+        return nil
+    }
+
+    private func leaveSidecar(for record: MeetingChunkRecord, because error: Error) {
+        let code = AmbientVault.failureCode(error)
+        // It says who was in the room and when, which a sealed session keeps to itself.
+        guard !AmbientVault.isSessionEncrypted(in: sessionDirectory) else {
+            Log.info("collab room: peer chunk \(record.index) is not in the manifest (code=\(code)); the session is sealed")
+            return
+        }
+        do {
+            try SessionFolder(directory).write(JSONEncoder().encode(record), to: Self.sidecarName(for: record.filename))
+            sidecars.insert(record.filename)
+            Log.info("collab room: peer chunk \(record.index) is not in the manifest (code=\(code)); its record is kept beside it")
+        } catch let sidecarError {
+            Log.info("collab room: peer chunk \(record.index) is not in the manifest (code=\(code)), nor its record "
+                + "beside it (code=\(AmbientVault.failureCode(sidecarError))); trying again at the next chunk")
+        }
+    }
+
+    // MARK: Chunks the manifest missed
+
+    /// Held while a record moves between a sidecar and the manifest, so that it is added once.
+    private static let recordLock = NSLock()
+    private static let sidecarSuffix = ".unrecorded.json"
+
+    /// `000007.wav` → `000007.unrecorded.json`, beside it.
+    static func sidecarName(for filename: String) -> String {
+        (filename as NSString).deletingPathExtension + sidecarSuffix
+    }
+
+    private static func appendRecord(_ record: MeetingChunkRecord, in sessionDirectory: URL) throws {
+        // A full disk can leave half a line, which would swallow the next one.
+        if !AmbientVault.isSessionEncrypted(in: sessionDirectory),
+           let folder = try? SessionFolder(sessionDirectory),
+           let manifest = try? folder.openForUpdating("manifest.jsonl"),
+           let end = try? manifest.seekToEnd(), end > 0
+        {
+            try manifest.seek(toOffset: end - 1)
+            if try manifest.read(upToCount: 1) != Data([0x0A]) {
+                try folder.append(Data([0x0A]), to: "manifest.jsonl", sync: false)
+            }
+        }
+        try MeetingStore.appendManifestEvent(.peerChunk(record), in: sessionDirectory)
+    }
+
+    /// Puts records that were left beside their WAVs into the manifest, so that finalization finds
+    /// that audio. Does nothing, and reads no manifest, for a session that has none.
+    static func recoverUnrecordedChunks(in sessionDirectory: URL) {
+        let root = sessionDirectory.appendingPathComponent("peers", isDirectory: true)
+        let fm = FileManager.default
+        guard let peers = try? fm.contentsOfDirectory(atPath: root.path), !TestDataGuard.refusesToTouch(sessionDirectory)
+        else { return }
+        recordLock.lock()
+        defer { recordLock.unlock() }
+        var recorded: Set<String>?
+        func key(_ record: MeetingChunkRecord) -> String {
+            "\(record.validatedPeerId ?? "")|\(record.channel.rawValue)|\(record.filename)"
+        }
+        for peer in peers {
+            guard let peerDir = MeetingStore.peerDirectory(sessionDirectory: sessionDirectory, peerId: peer) else { continue }
+            for channel in [MeetingChannel.mic, .system] {
+                let dir = channel == .system ? peerDir.appendingPathComponent("sys", isDirectory: true) : peerDir
+                let names = ((try? fm.contentsOfDirectory(atPath: dir.path)) ?? []).filter { $0.hasSuffix(sidecarSuffix) }
+                for name in names.sorted() {
+                    guard case .data(let data) = BoundedFile.read(dir.appendingPathComponent(name), maxBytes: 1024 * 1024),
+                          let record = try? JSONDecoder().decode(MeetingChunkRecord.self, from: data),
+                          MeetingCollabSessionLayout.safeChunkFilename(record.filename) == record.filename,
+                          sidecarName(for: record.filename) == name, record.channel == channel,
+                          record.validatedPeerId == peer.lowercased(),
+                          fm.fileExists(atPath: dir.appendingPathComponent(record.filename).path)
+                    else {
+                        Log.info("collab room: a peer chunk record beside its audio could not be used")
+                        continue
+                    }
+                    let known = recorded ?? Set(MeetingStore.readManifest(in: sessionDirectory).compactMap { event -> String? in
+                        if case .peerChunk(let known) = event { return key(known) }
+                        return nil
+                    })
+                    recorded = known
+                    do {
+                        if !known.contains(key(record)) {
+                            try appendRecord(record, in: sessionDirectory)
+                            recorded?.insert(key(record))
+                            Log.info("collab room: recovered the record of peer chunk \(record.index)")
+                        }
+                        try SessionFolder(dir).remove(name)
+                    } catch {
+                        Log.info("collab room: peer chunk \(record.index) still cannot be recorded (code=\(AmbientVault.failureCode(error)))")
+                        return
+                    }
+                }
+            }
+        }
     }
 
     private func appendPiece(
@@ -113,15 +239,20 @@ final class CollabPeerTrackWriter {
     ) throws {
         guard !samples.isEmpty else { return }
         if let c = slot, start != c.start + c.file.framesWritten || epoch != c.epoch {
-            try closeChunk(&slot)
+            closeChunk(&slot)
         }
         if slot == nil {
             let peer = try SessionFolder.create(at: sessionDirectory).makeSubfolder("peers").makeSubfolder(deviceId)
             if channel == .system { try peer.makeSubfolder("sys") }
+            // Creating a WAV empties one of the same name. The index moves on before anything can fail,
+            // and past any file the listing at the start did not show.
+            while FileManager.default.fileExists(atPath: directory.appendingPathComponent(Self.filename(nextChunkIndex)).path) {
+                nextChunkIndex += 1
+            }
             let idx = nextChunkIndex
             nextChunkIndex += 1
             let file = try PCM16WAVFile(
-                creating: directory.appendingPathComponent(String(format: "%06d.wav", idx)),
+                creating: directory.appendingPathComponent(Self.filename(idx)),
                 sampleRate: CollabRoomConstants.sampleRate)
             slot = OpenChunk(file: file, index: idx, start: start, epoch: epoch, anchors: [], lastAnchorIndex: .min)
         }
@@ -134,10 +265,12 @@ final class CollabPeerTrackWriter {
             try c.file.append(int16: Array(samples))
             slot = c
             if c.file.framesWritten >= CollabRoomConstants.peerChunkFrames {
-                try closeChunk(&slot)
+                closeChunk(&slot)
             }
         }
     }
+
+    private static func filename(_ index: Int) -> String { String(format: "%06d.wav", index) }
 
     /// Writes the not-yet-written part of `frame`. Returns the number of samples written.
     @discardableResult
@@ -167,10 +300,12 @@ final class CollabPeerTrackWriter {
         return totalWritten
     }
 
-    /// Closes open chunks (if any) and records them in `manifest.jsonl`.
+    /// Closes open chunks (if any) and records them in `manifest.jsonl`. Throws when some could not
+    /// be recorded; they are closed all the same, and their records kept.
     func rotate() throws {
-        try closeChunk(&backfillChunk)
-        try closeChunk(&liveChunk)
+        closeChunk(&backfillChunk)
+        closeChunk(&liveChunk)
+        if let error = recordClosedChunks() { throw error }
     }
 
     func close() {
@@ -291,8 +426,14 @@ struct CollabSessionState: Codable, Equatable, Sendable {
     /// - `transcript.json` is missing or has `segments.isEmpty` (broken/empty host package), OR
     /// - no local partial WAV chunks remain in `mic/`/`sys/` AND `audio.m4a` (the full imported
     ///   room mix) is present on disk.
+    ///
+    /// Asked before every local finalize and recovery, so this is also where peer audio the
+    /// manifest missed is put back into it.
     static func blocksLocalFinalize(_ sessionDir: URL) -> Bool {
-        guard load(in: sessionDir)?.phase == .packageImported else { return false }
+        guard load(in: sessionDir)?.phase == .packageImported else {
+            CollabPeerTrackWriter.recoverUnrecordedChunks(in: sessionDir)
+            return false
+        }
         guard let doc = MeetingStore.loadTranscript(in: sessionDir), !doc.segments.isEmpty else {
             return false
         }
@@ -536,7 +677,7 @@ enum CollabFinalPackage {
     /// Refuses to publish a 0-segment empty transcript when `audio.m4a` has substantial duration
     /// (`> 10 s`), preventing a failed re-transcription from wiping peers.
     static func isSafeToPublish(sessionDir: URL) -> Bool {
-        guard let doc = MeetingStore.loadTranscript(in: sessionDir) else { return false }
+        guard fits("transcript.json", in: sessionDir), let doc = MeetingStore.loadTranscript(in: sessionDir) else { return false }
         let audio = sessionDir.appendingPathComponent("audio.m4a")
         guard FileManager.default.fileExists(atPath: audio.path) else { return false }
         if doc.segments.isEmpty,
@@ -548,17 +689,33 @@ enum CollabFinalPackage {
         return true
     }
 
+    /// The most bytes the package file `name` may have.
+    static func maxBytes(of name: String) -> Int {
+        name == "audio.m4a" ? CollabRoomConstants.packageAudioMaxBytes : CollabRoomConstants.packageJSONMaxBytes
+    }
+
+    /// Whether the file is within its limit, before anything of it is read. One that is missing is.
+    private static func fits(_ name: String, in directory: URL) -> Bool {
+        BoundedFile.size(of: directory.appendingPathComponent(name)).map { $0 <= Int64(maxBytes(of: name)) } ?? true
+    }
+
     /// Freezes the host's finished room into `outgoingDir`: a privacy-scrubbed transcript (no host
     /// title, no host-local speaker renames), the speaker embeddings and the crossfaded room mix.
     static func prepare(
         sessionDir: URL, outgoingDir: URL, roomId: String, hostDeviceId: String, hostEpoch: UInt64
     ) throws -> FinalPackageOffer {
+        guard fits("transcript.json", in: sessionDir) else {
+            throw CollabError.storage("The room's transcript is too large to share.")
+        }
         guard var doc = MeetingStore.loadTranscript(in: sessionDir) else {
             throw CollabError.storage("The room has no transcript yet.")
         }
         let audio = sessionDir.appendingPathComponent("audio.m4a")
         guard FileManager.default.fileExists(atPath: audio.path) else {
             throw CollabError.storage("The room has no audio mix yet.")
+        }
+        guard fits("audio.m4a", in: sessionDir) else {
+            throw CollabError.storage("The room's audio is too large to share.")
         }
         if doc.segments.isEmpty,
            let duration = MeetingStorageTier.audioDurationSeconds(of: audio),
@@ -592,14 +749,22 @@ enum CollabFinalPackage {
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         try encoder.encode(doc).write(to: outgoingDir.appendingPathComponent("transcript.json"), options: .atomic)
         let embeddings = sessionDir.appendingPathComponent("embeddings.json")
-        let embeddingsData = (try? Data(contentsOf: embeddings)) ?? Data("{}".utf8)
+        var embeddingsData = Data("{}".utf8)
+        switch BoundedFile.read(embeddings, maxBytes: maxBytes(of: "embeddings.json")) {
+        case .data(let data): embeddingsData = data
+        case .missing: break
+        case .refused, .failed: Log.info("collab room: left out speaker embeddings that are unreadable or too large")
+        }
         try embeddingsData.write(to: outgoingDir.appendingPathComponent("embeddings.json"), options: .atomic)
         try fm.copyItem(at: audio, to: outgoingDir.appendingPathComponent("audio.m4a"))
 
         var files: [FinalPackageFile] = []
         for name in fileNames {
-            let data = try Data(contentsOf: outgoingDir.appendingPathComponent(name))
-            files.append(FinalPackageFile(name: name, size: data.count, sha256: data.sha256Hex))
+            let digest = try CollabFileDigest(of: outgoingDir.appendingPathComponent(name), maxBytes: maxBytes(of: name))
+            files.append(FinalPackageFile(name: name, size: digest.size, sha256: digest.sha256))
+        }
+        guard files.reduce(0, { $0 + $1.size }) <= CollabRoomConstants.packageMaxBytes else {
+            throw CollabError.storage("The room is too large to share.")
         }
         let packageId = Data((roomId + files.map(\.sha256).joined()).utf8).sha256Hex
         return FinalPackageOffer(packageId: packageId, roomId: roomId, hostDeviceId: hostDeviceId, hostEpoch: hostEpoch, files: files)
@@ -613,8 +778,9 @@ enum CollabFinalPackage {
     }
 
     static func isValid(_ offer: FinalPackageOffer) -> Bool {
-        Set(offer.files.map(\.name)) == Set(fileNames)
-            && offer.files.allSatisfy { $0.size >= 0 && $0.size <= 2_000_000_000 && $0.sha256.count == 64 }
+        offer.files.count == fileNames.count && Set(offer.files.map(\.name)) == Set(fileNames)
+            && offer.files.allSatisfy { $0.size >= 0 && $0.size <= maxBytes(of: $0.name) && $0.sha256.count == 64 }
+            && offer.files.reduce(0) { $0 + $1.size } <= CollabRoomConstants.packageMaxBytes
             && offer.packageId.count == 64 && offer.packageId.allSatisfy(\.isHexDigit)
     }
 
@@ -642,7 +808,7 @@ enum CollabFinalPackage {
         let handle = try SessionFolder(stagingDir).openForUpdating(chunk.name + ".part", create: true)
         defer { try? handle.close() }
         let current = Int(try handle.seekToEnd())
-        guard chunk.offset == current, current + chunk.data.count <= file.size else { return }
+        guard chunk.offset == current, current + chunk.data.count <= min(file.size, maxBytes(of: file.name)) else { return }
         try handle.write(contentsOf: chunk.data)
     }
 
@@ -651,12 +817,23 @@ enum CollabFinalPackage {
         return offer.files.allSatisfy { offsets[$0.name] == $0.size }
     }
 
-    /// SHA-256 of every staged file against the offer.
+    /// SHA-256 of every staged file against the offer. A file of another size is not read at all.
     static func verify(stagingDir: URL, offer: FinalPackageOffer) -> Bool {
         offer.files.allSatisfy { f in
-            guard let data = try? Data(contentsOf: stagingDir.appendingPathComponent(f.name + ".part")) else { return false }
-            return data.count == f.size && data.sha256Hex == f.sha256
+            let url = stagingDir.appendingPathComponent(f.name + ".part")
+            guard f.size <= maxBytes(of: f.name), BoundedFile.size(of: url) == Int64(f.size),
+                  let digest = try? CollabFileDigest(of: url, maxBytes: f.size)
+            else { return false }
+            return digest.size == f.size && digest.sha256 == f.sha256
         }
+    }
+
+    /// A staged JSON file, no more of it than its limit.
+    private static func stagedJSON(_ name: String, in stagingDir: URL) -> Data? {
+        guard case .data(let data) = BoundedFile.read(
+            stagingDir.appendingPathComponent(name + ".part"), maxBytes: maxBytes(of: name))
+        else { return nil }
+        return data
     }
 
     // MARK: Import
@@ -668,14 +845,14 @@ enum CollabFinalPackage {
     static func importPackage(
         offer: FinalPackageOffer, stagingDir: URL, into sessionDir: URL, localDeviceId: String
     ) throws -> MeetingTranscriptDocument {
-        guard verify(stagingDir: stagingDir, offer: offer) else {
+        guard isValid(offer) else { throw CollabError.storage("The room package is not one alo can use.") }
+        guard verify(stagingDir: stagingDir, offer: offer), let transcript = stagedJSON("transcript.json", in: stagingDir) else {
             throw CollabError.storage("The room package failed its checksum.")
         }
         let decoder = JSONDecoder()
-        var doc = try decoder.decode(
-            MeetingTranscriptDocument.self, from: Data(contentsOf: stagingDir.appendingPathComponent("transcript.json.part")))
-        let embeddings = (try? decoder.decode(
-            [String: [Float]].self, from: Data(contentsOf: stagingDir.appendingPathComponent("embeddings.json.part")))) ?? [:]
+        var doc = try decoder.decode(MeetingTranscriptDocument.self, from: transcript)
+        let embeddings = stagedJSON("embeddings.json", in: stagingDir)
+            .flatMap { try? decoder.decode([String: [Float]].self, from: $0) } ?? [:]
 
         let local = MeetingStore.loadTranscript(in: sessionDir)
         let events = MeetingStore.readManifest(in: sessionDir)
