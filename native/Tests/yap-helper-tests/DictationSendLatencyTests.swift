@@ -627,15 +627,15 @@ final class DictationSendLatencyTests: XCTestCase {
         XCTAssertFalse(try isRecorded(configAt: url))
     }
 
-    /// `yap off` and the like write one switch over a file they cannot read. What is there then
-    /// is in order, and has forgotten that Ambient was locked.
+    /// `yap off` and the like write one switch over a damaged file: Ambient stays locked fail-closed
+    /// instead of forgetting that the vault was on.
     func testNoSendIsRecordedAfterOneSwitchReplacedADamagedFile() throws {
         let place = container.appendingPathComponent("replaced", isDirectory: true)
         try FileManager.default.createDirectory(at: place, withIntermediateDirectories: true)
         let url = place.appendingPathComponent("config.json")
         try config { $0[self.vault] = true }.dropLast(20).write(to: url)
         Config.persist("paused", false, to: url)
-        XCTAssertFalse(Config.load(from: url).ambientEncryptWithSecureEnclave)
+        XCTAssertTrue(Config.load(from: url).ambientEncryptWithSecureEnclave)
         XCTAssertFalse(try isRecorded(configAt: url))
     }
 

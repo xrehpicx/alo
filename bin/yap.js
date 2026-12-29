@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { spawn, spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { homedir, userInfo } from 'node:os'
 import path from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
@@ -234,11 +234,37 @@ function readJSON(file, fallback) {
   }
 }
 
+const MAX_CONFIG_BYTES = 4 * 1024 * 1024
+
+function readConfigObject(file) {
+  let st
+  try {
+    st = statSync(file)
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return { ok: true, missing: true, value: {} }
+    return { ok: false, reason: 'unreadable' }
+  }
+  if (!st.isFile() || st.size > MAX_CONFIG_BYTES) return { ok: false, reason: 'oversized' }
+  try {
+    const parsed = JSON.parse(readFileSync(file, 'utf8'))
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return { ok: false, reason: 'corrupt' }
+    return { ok: true, missing: false, value: parsed }
+  } catch {
+    return { ok: false, reason: 'corrupt' }
+  }
+}
+
 function readConfig() {
-  return readJSON(configPath, {})
+  const res = readConfigObject(configPath)
+  if (res.ok) return res.value
+  return { ambientEncryptWithSecureEnclave: true }
 }
 
 function writeConfig(config) {
+  const existing = readConfigObject(configPath)
+  if (!existing.ok) {
+    die(`settings file at ${configPath} is ${existing.reason}; refusing to overwrite it.`)
+  }
   mkdirSync(path.dirname(configPath), { recursive: true })
   writeFileSync(configPath, JSON.stringify(config, null, 2) + '\n')
 }
