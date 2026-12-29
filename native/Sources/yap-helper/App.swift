@@ -769,7 +769,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         DistributedNotificationCenter.default().addObserver(
             self, selector: #selector(handleReopenNotification), name: Self.reopenNotification, object: nil)
         startMeetingIPCServer()
-        meetingController.scanRecoverableSessions(autoQueueConfig: config)
+        meetingController.scanRecoverableSessions(autoQueueConfig: config) { [weak self] found in
+            if !found.isEmpty { self?.store?.reloadMeetings() }
+        }
         systemPacks.install(makeSystemActions(), config: config)
         refresh()
 

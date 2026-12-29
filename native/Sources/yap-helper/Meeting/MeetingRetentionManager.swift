@@ -60,7 +60,7 @@ struct WaveformCache: Codable, Equatable, Sendable {
 
     static func load(in sessionDir: URL) -> WaveformCache? {
         let url = sessionDir.appendingPathComponent(fileName)
-        guard let data = try? Data(contentsOf: url),
+        guard let data = MeetingStore.readBoundedData(at: url, maxBytes: 1 << 20),
               let cache = try? JSONDecoder().decode(WaveformCache.self, from: data),
               !cache.mixed.isEmpty
         else { return nil }
@@ -665,28 +665,96 @@ enum MeetingRetentionManager {
         return stats
     }
 
-    static func measureSessionBytes(in sessionDir: URL) -> (audioBytes: Int64, textBytes: Int64) {
-        let fm = FileManager.default
-        guard let enumerator = fm.enumerator(
-            at: sessionDir,
-            includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey],
-            options: [.skipsHiddenFiles]
-        ) else { return (0, 0) }
-
+    /// How much a session takes on disk. Only the first `maxFilesPerFolder` of each folder are counted, so a
+    /// damaged one cannot hold up the rest. Too low a sum only means that less is evicted.
+    static func measureSessionBytes(
+        in sessionDir: URL, maxFilesPerFolder: Int = MeetingStore.maxChannelFiles
+    ) -> (audioBytes: Int64, textBytes: Int64) {
         var audio: Int64 = 0
         var text: Int64 = 0
-        for case let fileURL as URL in enumerator {
-            guard let vals = try? fileURL.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
-                  vals.isRegularFile == true,
-                  let size = vals.fileSize
-            else { continue }
-            if audioExtensions.contains(fileURL.pathExtension.lowercased()) {
-                audio += Int64(size)
-            } else {
-                text += Int64(size)
+        /// Takes over `folder`.
+        func measure(_ folder: Int32, depth: Int) {
+            guard folder >= 0 else { return }
+            guard let stream = fdopendir(folder) else {
+                close(folder)
+                return
+            }
+            defer { closedir(stream) }
+            var seen = 0
+            while seen < maxFilesPerFolder, let entry = readdir(stream) {
+                let name = withUnsafeBytes(of: &entry.pointee.d_name) {
+                    String(decoding: $0.prefix(Int(entry.pointee.d_namlen)), as: UTF8.self)
+                }
+                guard !name.hasPrefix(".") else { continue }
+                seen += 1
+                var info = stat()
+                guard fstatat(dirfd(stream), name, &info, AT_SYMLINK_NOFOLLOW) == 0 else { continue }
+                switch info.st_mode & S_IFMT {
+                case S_IFDIR where depth < 8:
+                    measure(openat(dirfd(stream), name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC), depth: depth + 1)
+                case S_IFREG where audioExtensions.contains((name as NSString).pathExtension.lowercased()):
+                    audio += info.st_size
+                case S_IFREG:
+                    text += info.st_size
+                default: break
+                }
             }
         }
+        measure(open(sessionDir.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC), depth: 0)
         return (audio, text)
+    }
+
+    /// Runs `enforcePolicy` for whoever asks often, such as each slice of an Ambient episode: it goes
+    /// through every session there is. The first request is seen to at once and off the caller's
+    /// thread, those in the next `interval` by one run at its end, with what the last of them asked for.
+    final class Schedule: @unchecked Sendable {
+        struct Request: Equatable, Sendable {
+            var budgetBytes: Int64
+            var maxAudioAgeDays: Int?
+            var root: URL
+            var activeSessionId: String?
+        }
+
+        private let interval: TimeInterval
+        private let enforce: @Sendable (Request) -> Void
+        private let queue = DispatchQueue(label: "yap.meeting.retention", qos: .utility)
+        private let lock = NSLock()
+        private var waiting: Request?
+        private var isScheduled = false
+        private var lastRun: TimeInterval?
+
+        init(
+            interval: TimeInterval = 10 * 60,
+            enforce: @escaping @Sendable (Request) -> Void = {
+                MeetingRetentionManager.enforcePolicy(
+                    budgetBytes: $0.budgetBytes, maxAudioAgeDays: $0.maxAudioAgeDays, root: $0.root,
+                    activeSessionId: $0.activeSessionId)
+            }
+        ) {
+            self.interval = interval
+            self.enforce = enforce
+        }
+
+        func request(_ request: Request) {
+            let delay: TimeInterval? = lock.withLock {
+                waiting = request
+                guard !isScheduled else { return nil }
+                isScheduled = true
+                return lastRun.map { max(0, $0 + interval - ProcessInfo.processInfo.systemUptime) } ?? 0
+            }
+            guard let delay else { return }
+            queue.asyncAfter(deadline: .now() + delay) { [weak self] in self?.run() }
+        }
+
+        private func run() {
+            let request = lock.withLock {
+                defer { waiting = nil }
+                isScheduled = false
+                lastRun = ProcessInfo.processInfo.systemUptime
+                return waiting
+            }
+            if let request { enforce(request) }
+        }
     }
 
     /// Evicts audio-only files from oldest unpinned sessions until total storage is within
@@ -717,13 +785,22 @@ enum MeetingRetentionManager {
         let iso = ISO8601DateFormatter()
         var candidates: [Candidate] = []
         var totalBytes: Int64 = 0
+        let ageCutoff: Date? = maxAudioAgeDays.flatMap { days in
+            days > 0 ? now.addingTimeInterval(-Double(days) * 86_400) : nil
+        }
 
+        var measured: [(dir: URL, audio: Int64, text: Int64)] = []
         for dir in dirs {
             guard (try? dir.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { continue }
-            let id = dir.lastPathComponent
             let (audio, text) = measureSessionBytes(in: dir)
             totalBytes += audio + text
+            measured.append((dir, audio, text))
+        }
+        // Mostly there is nothing to do, and no reason to read a single transcript.
+        guard ageCutoff != nil || (budgetBytes > 0 && totalBytes > budgetBytes) else { return 0 }
 
+        for (dir, audio, text) in measured {
+            let id = dir.lastPathComponent
             // Never touch live, locked, or unfinalized sessions.
             if id == activeSessionId || MeetingStore.isSessionLocked(dir) { continue }
             guard let doc = MeetingStore.loadTranscript(in: dir), doc.status == .completed else { continue }
@@ -740,10 +817,6 @@ enum MeetingRetentionManager {
 
         // Oldest first for LRU audio eviction.
         candidates.sort { $0.createdDate < $1.createdDate }
-
-        let ageCutoff: Date? = maxAudioAgeDays.flatMap { days in
-            days > 0 ? now.addingTimeInterval(-Double(days) * 86_400) : nil
-        }
 
         var evicted = 0
         for c in candidates where !c.isProtected {

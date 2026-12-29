@@ -61,6 +61,8 @@ final class AmbientEpisodeSpool {
         private func ensureFile() throws -> PCM16WAVFile {
             if let file, framesInChunk < AmbientEpisodeSpool.chunkFrames { return file }
             file?.close(sync: false)
+            // Should the next one not open, this must not be taken for the open one.
+            file = nil
             let url = directory.appendingPathComponent(String(format: "chunk_%04d.wav", chunkIndex))
             chunkIndex += 1
             framesInChunk = 0
@@ -484,9 +486,9 @@ enum AmbientEpisodeArchiver {
         return true
     }
 
+    /// The recordings in `dir`, in order. Never more than `MeetingStore.maxChannelFiles` of them.
     static func wavFiles(in dir: URL) -> [URL] {
-        ((try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? [])
-            .filter { $0.pathExtension.lowercased() == "wav" }
+        (MeetingStore.channelFiles(in: dir)?.names ?? []).map { dir.appendingPathComponent($0) }
     }
 
     /// True only when there is certainly nothing at `url`, not when it cannot be looked at.
@@ -571,6 +573,14 @@ enum AmbientEpisodeArchiver {
         root: URL = MeetingStore.rootDirectory, excluding: Set<String> = [],
         onRecovered: ((MeetingTranscriptDocument) -> Void)? = nil
     ) -> Int {
+        sweep(root: root, excluding: excluding, wavFiles: { wavFiles(in: $0) }, onRecovered: onRecovered)
+    }
+
+    /// `sweepOrphanedSpools`, looking for a session's audio with `wavFiles`.
+    static func sweep(
+        root: URL, excluding: Set<String> = [], wavFiles: (URL) -> [URL],
+        onRecovered: ((MeetingTranscriptDocument) -> Void)?
+    ) -> Int {
         guard !TestDataGuard.refusesToTouch(root) else {
             Log.info("ambient: crash sweep refused — real Meetings folder under XCTest")
             return 0
@@ -585,7 +595,19 @@ enum AmbientEpisodeArchiver {
                   !excluding.contains(dir.lastPathComponent),
                   !MeetingStore.isSessionLocked(dir)
             else { continue }
-            let hasSpool = !wavFiles(in: dir.appendingPathComponent("mic", isDirectory: true)).isEmpty
+            // Other meetings are left alone before their audio is looked for. One that does not say what
+            // it is, or says so in an old way, is asked by its transcript.
+            if !AmbientVault.isSessionEncrypted(in: dir) {
+                let summary = MeetingStore.loadSummary(in: dir)
+                    .flatMap { $0.searchSchemaVersion >= MeetingSessionRecord.currentSearchSchemaVersion ? $0 : nil }
+                guard summary?.isAmbient ?? MeetingStore.loadTranscript(in: dir)?.isAmbient ?? false else { continue }
+            }
+            let spool = wavFiles(dir.appendingPathComponent("mic", isDirectory: true))
+            guard spool.count < MeetingStore.maxChannelFiles else {
+                Log.info("ambient: \(dir.lastPathComponent) has too many audio files, so its audio was not rebuilt")
+                continue
+            }
+            let hasSpool = !spool.isEmpty
             let staleLock = fm.fileExists(atPath: dir.appendingPathComponent("recording.lock").path)
             guard hasSpool || staleLock else { continue }
             // Vault-sealed episodes have no readable transcript; just clear the stale lock.
@@ -603,10 +625,7 @@ enum AmbientEpisodeArchiver {
             // here leaves the lock file, so the next sweep still finds the episode.
             guard let lock = MeetingStore.acquireSessionLock(in: dir) else { continue }
             let gain = MeetingBleedGate.normalizeQuietMicIfNeeded(
-                (try? PCM16WAVFile.readFloats(
-                    from: wavFiles(in: dir.appendingPathComponent("mic", isDirectory: true))
-                        .sorted { $0.lastPathComponent < $1.lastPathComponent }[0],
-                    maxFrames: 16_000 * 60)) ?? []
+                (try? PCM16WAVFile.readFloats(from: spool[0], maxFrames: 16_000 * 60)) ?? []
             ).gain
             let archived = archiveSpool(in: dir, gain: gain, waveform: nil)
             lock.release()

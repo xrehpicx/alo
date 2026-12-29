@@ -1109,6 +1109,36 @@ final class MeetingRecorder: @unchecked Sendable {
     static let targetSampleRate = 16_000.0
     static let chunkDurationSeconds = 60.0
     static let chunkTargetFrames: Int64 = Int64(targetSampleRate * chunkDurationSeconds)
+    /// The most silence that is written for one gap. The manifest still says how long the gap was.
+    static let maxGapFrames = Int(targetSampleRate) * 120
+    /// The most silence that is written for all the gaps of one channel in a recording: 690 MB.
+    static let maxSessionGapFrames = Int(targetSampleRate) * 6 * 3600
+
+    /// How many frames of silence to write for a gap. None for a length that is not one, which the
+    /// clocks of a device that is going away have given.
+    static func boundedGapFrames(seconds: Double) -> Int {
+        guard seconds.isFinite, seconds > 0 else { return 0 }
+        return Int((min(seconds, Double(maxGapFrames) / targetSampleRate) * targetSampleRate).rounded())
+    }
+
+    /// The same for samples a ring had no room for.
+    static func boundedDroppedFrames(dropped: Int, sampleRate: Double) -> Int {
+        boundedGapFrames(seconds: droppedSeconds(dropped, sampleRate: sampleRate))
+    }
+
+    private static func droppedSeconds(_ dropped: Int, sampleRate: Double) -> Double {
+        dropped > 0 && sampleRate.isFinite && sampleRate > 0 ? Double(dropped) / sampleRate : 0
+    }
+
+    struct LowDiskSpace: LocalizedError, Equatable {
+        let freeBytes: Int64
+
+        var errorDescription: String? {
+            String(
+                format: "Low disk space (%.1f GB free). Recording paused to protect your meeting.",
+                Double(freeBytes) / (1024.0 * 1024.0 * 1024.0))
+        }
+    }
 
     final class ChannelWriter {
         let channel: MeetingChannel
@@ -1130,14 +1160,22 @@ final class MeetingRecorder: @unchecked Sendable {
         /// Microphone only: how loudly people talk here, for the meter. Starts from how the user talks
         /// and follows whoever is in the room, so it is never saved.
         var heard = VoiceLevelAnalyzer(voice: PersonalVoiceFloorStore.shared.load())
+        private let availableDiskBytes: (URL) -> Int64?
+        private var lastDiskCheckUptime: TimeInterval?
+        private var gapFramesWritten = 0
+        var maxSessionGapFrames = MeetingRecorder.maxSessionGapFrames
+        /// Every file this writer has made.
+        private var madeFiles: [URL] = []
 
         init(
             channel: MeetingChannel,
             directory: URL,
             startingChunkIndex: Int = 0,
             existingSamples: Int64 = 0,
-            lastAnchorSessionSec: Double = -10
+            lastAnchorSessionSec: Double = -10,
+            availableDiskBytes: @escaping (URL) -> Int64? = { MeetingRecorder.availableDiskBytes(at: $0) }
         ) {
+            self.availableDiskBytes = availableDiskBytes
             self.channel = channel
             self.directory = directory
             self.chunkIndex = startingChunkIndex
@@ -1147,13 +1185,62 @@ final class MeetingRecorder: @unchecked Sendable {
         }
 
         func openChunkIfNeeded() throws {
-            if currentFile == nil {
-                let name = String(format: "%06d.wav", chunkIndex)
-                let url = directory.appendingPathComponent(name)
-                currentFile = try PCM16WAVFile(creating: url, sampleRate: Int(MeetingRecorder.targetSampleRate))
-                chunkStartSample = totalSamplesWritten
-                chunkAnchors.removeAll(keepingCapacity: true)
+            guard currentFile == nil else { return }
+            var url = directory.appendingPathComponent(String(format: "%06d.wav", chunkIndex))
+            // Opening one that is there would empty it.
+            var info = stat()
+            while lstat(url.path, &info) == 0 {
+                chunkIndex += 1
+                url = directory.appendingPathComponent(String(format: "%06d.wav", chunkIndex))
             }
+            currentFile = try PCM16WAVFile(creating: url, sampleRate: Int(MeetingRecorder.targetSampleRate))
+            madeFiles.append(url)
+            chunkStartSample = totalSamplesWritten
+            chunkAnchors.removeAll(keepingCapacity: true)
+        }
+
+        /// The open chunk and how much still fits into it, which is always something: a full one is
+        /// closed first. Ask again for every piece, as closing one leaves the file of the last piece behind.
+        private func openChunkWithRoom(sessionDir: URL) throws -> (file: PCM16WAVFile, room: Int) {
+            if let file = currentFile, file.framesWritten >= MeetingRecorder.chunkTargetFrames {
+                try rotateChunk(sessionDir: sessionDir)
+            }
+            try openChunkIfNeeded()
+            guard let file = currentFile else { throw PCM16WAVFile.Failure.closed }
+            return (file, Int(MeetingRecorder.chunkTargetFrames - file.framesWritten))
+        }
+
+        /// Writes `frames` of silence over as many chunks as it takes, while the disk has room for it.
+        private func writeSilence(frames: Int, checksDisk: Bool = true, sessionDir: URL) throws {
+            var remaining = frames
+            while remaining > 0 {
+                if checksDisk { try checkDiskSpace() }
+                let (file, room) = try openChunkWithRoom(sessionDir: sessionDir)
+                let step = min(remaining, room)
+                try file.appendSilence(frames: step)
+                totalSamplesWritten += Int64(step)
+                remaining -= step
+                if step == room { try rotateChunk(sessionDir: sessionDir) }
+            }
+        }
+
+        /// Asks macOS once a second at most, however many short gaps there are, but again for each chunk.
+        private func checkDiskSpace() throws {
+            let now = ProcessInfo.processInfo.systemUptime
+            if let last = lastDiskCheckUptime, now - last < 1, currentFile != nil { return }
+            if let free = availableDiskBytes(directory), free < MeetingRecorder.minFreeDiskBytes {
+                lastDiskCheckUptime = nil
+                throw LowDiskSpace(freeBytes: free)
+            }
+            lastDiskCheckUptime = now
+        }
+
+        /// Removes everything this writer has made, for a recording that did not begin after all.
+        func discard() {
+            currentFile?.close(sync: false)
+            currentFile = nil
+            for url in madeFiles { try? FileManager.default.removeItem(at: url) }
+            madeFiles = []
         }
 
         func append(
@@ -1198,72 +1285,44 @@ final class MeetingRecorder: @unchecked Sendable {
         /// Writes pre-rolled 16 kHz mono samples (e.g. when continuing a hands-free dictation
         /// take into a meeting), rotating cleanly across 60 s chunk boundaries.
         func appendPreRoll(samples16k: [Float], sessionDir: URL) throws {
-            guard !samples16k.isEmpty else { return }
-            try openChunkIfNeeded()
             var offset = 0
             while offset < samples16k.count {
-                try openChunkIfNeeded()
-                guard let file = currentFile else { return }
-                let room = max(1, Int(MeetingRecorder.chunkTargetFrames - file.framesWritten))
+                let (file, room) = try openChunkWithRoom(sessionDir: sessionDir)
                 let step = min(samples16k.count - offset, room)
-                let slice = Array(samples16k[offset..<(offset + step)])
-                try file.append(floats: slice)
+                try file.append(floats: Array(samples16k[offset..<(offset + step)]))
                 totalSamplesWritten += Int64(step)
                 offset += step
-                if file.framesWritten >= MeetingRecorder.chunkTargetFrames {
-                    try rotateChunk(sessionDir: sessionDir)
-                }
+                if step == room { try rotateChunk(sessionDir: sessionDir) }
             }
         }
 
         /// Writes aligned leading silence for a secondary channel matching a primary channel's
         /// pre-roll frame count (without emitting a `.gap` dropout event).
         func appendPreRollSilence(frames: Int, sessionDir: URL) throws {
-            guard frames > 0 else { return }
-            var remaining = frames
-            while remaining > 0 {
-                try openChunkIfNeeded()
-                guard let file = currentFile else { return }
-                let room = max(1, Int(MeetingRecorder.chunkTargetFrames - file.framesWritten))
-                let step = min(remaining, room)
-                try file.appendSilence(frames: step)
-                totalSamplesWritten += Int64(step)
-                remaining -= step
-                if file.framesWritten >= MeetingRecorder.chunkTargetFrames {
-                    try rotateChunk(sessionDir: sessionDir)
-                }
-            }
+            // A few seconds before a dictation are never worth refusing the meeting for.
+            try writeSilence(frames: frames, checksDisk: frames > MeetingRecorder.maxGapFrames, sessionDir: sessionDir)
         }
 
         /// Pads a detected audio drop or device-change gap with silence so mic and system channels
         /// stay sample-aligned for bleed suppression and timeline mapping, and logs `.gap`.
+        /// `gapSeconds` is how long it really was, when `frames` is less than that. No more than
+        /// `maxGapFrames` are written, nor `maxSessionGapFrames` altogether: `paddedFrames` says how many.
         func appendSilenceGap(
             frames: Int,
+            gapSeconds: Double? = nil,
             sessionSeconds: Double,
             sessionDir: URL
         ) throws {
             guard frames > 0 else { return }
-            try openChunkIfNeeded()
-            guard let file = currentFile else { return }
-            var remaining = frames
-            while remaining > 0 {
-                let room = max(1, Int(MeetingRecorder.chunkTargetFrames - file.framesWritten))
-                let step = min(remaining, room)
-                try file.appendSilence(frames: step)
-                totalSamplesWritten += Int64(step)
-                remaining -= step
-                if file.framesWritten >= MeetingRecorder.chunkTargetFrames {
-                    try rotateChunk(sessionDir: sessionDir)
-                    if remaining > 0 { try openChunkIfNeeded() }
-                }
-            }
-            let gapSeconds = Double(frames) / MeetingRecorder.targetSampleRate
+            let padded = max(0, min(frames, MeetingRecorder.maxGapFrames, maxSessionGapFrames - gapFramesWritten))
+            gapFramesWritten += padded
+            try writeSilence(frames: padded, sessionDir: sessionDir)
             try MeetingStore.appendManifestEvent(
                 .gap(
                     channel: channel,
                     sessionSeconds: sessionSeconds,
-                    gapSeconds: gapSeconds,
-                    paddedFrames: Int64(frames)
+                    gapSeconds: gapSeconds ?? Double(frames) / MeetingRecorder.targetSampleRate,
+                    paddedFrames: Int64(padded)
                 ),
                 in: sessionDir
             )
@@ -1284,6 +1343,9 @@ final class MeetingRecorder: @unchecked Sendable {
                 sampleRate: MeetingRecorder.targetSampleRate,
                 anchors: chunkAnchors
             )
+            // Before anything here can fail: the next chunk must never get the name of this one.
+            chunkIndex += 1
+            chunkAnchors.removeAll(keepingCapacity: true)
             closedChunks.append((file.url, frames))
             let reach = Int64(2 * GhostWindowEngine.reach * MeetingRecorder.targetSampleRate)
             var held = closedChunks.reduce(0) { $0 + $1.frames }
@@ -1292,8 +1354,6 @@ final class MeetingRecorder: @unchecked Sendable {
                 closedChunks.removeFirst()
             }
             try MeetingStore.appendManifestEvent(.chunkClosed(record), in: sessionDir)
-            chunkIndex += 1
-            chunkAnchors.removeAll(keepingCapacity: true)
         }
 
         /// Silences the newest `seconds` of this recording and nothing before it.
@@ -1355,6 +1415,10 @@ final class MeetingRecorder: @unchecked Sendable {
     private var micCapture: MeetingMicCapture?
     /// Set before `start` / `resume`.
     var isAutoMicSwitchEnabled = false
+    /// The free space of the disk a folder is on. Replaced in tests, before `start` / `resume`.
+    var availableDiskBytes: (URL) -> Int64? = { MeetingRecorder.availableDiskBytes(at: $0) }
+    /// Stands in for the microphone in tests (see `MeetingMicCapture`).
+    var openMicForTesting: ((AudioDeviceID?) throws -> AudioDeviceID)?
     private var autoMic: MeetingAutoMic?
     private var _openMicID: AudioDeviceID?
     private var _pickedMicID: AudioDeviceID?
@@ -1582,6 +1646,9 @@ final class MeetingRecorder: @unchecked Sendable {
     }
 
     static func availableDiskBytes(at url: URL) -> Int64? {
+        var url = url
+        // A URL keeps the answer, and the same one is asked for as long as a meeting goes on.
+        url.removeAllCachedResourceValues()
         if let vals = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey]) {
             if let important = vals.volumeAvailableCapacityForImportantUsage, important > 0 {
                 return important
@@ -1591,6 +1658,11 @@ final class MeetingRecorder: @unchecked Sendable {
             }
         }
         return nil
+    }
+
+    private func handleDiskFailure(_ error: Error, doing what: String, sessionDir: URL) {
+        handleDiskFailure(
+            error is LowDiskSpace ? error.localizedDescription : "\(what): \(error.localizedDescription)", sessionDir: sessionDir)
     }
 
     private func handleDiskFailure(_ message: String, sessionDir: URL) {
@@ -1655,11 +1727,15 @@ final class MeetingRecorder: @unchecked Sendable {
         micRing.reset()
         sysRing.reset()
 
-        let micW = ChannelWriter(channel: .mic, directory: created.directory.appendingPathComponent("mic", isDirectory: true))
-        let sysW = ChannelWriter(channel: .system, directory: created.directory.appendingPathComponent("sys", isDirectory: true))
+        let micW = ChannelWriter(
+            channel: .mic, directory: created.directory.appendingPathComponent("mic", isDirectory: true),
+            availableDiskBytes: availableDiskBytes)
+        let sysW = ChannelWriter(
+            channel: .system, directory: created.directory.appendingPathComponent("sys", isDirectory: true),
+            availableDiskBytes: availableDiskBytes)
 
         // Start microphone capture. If this fails, remove the empty session folder immediately.
-        let micCap = MeetingMicCapture(ringBuffer: micRing)
+        let micCap = MeetingMicCapture(ringBuffer: micRing, openForTesting: openMicForTesting)
         let mover = connect(micCap)
         do {
             try micCap.start()
@@ -1780,18 +1856,33 @@ final class MeetingRecorder: @unchecked Sendable {
         guard !isRecording else {
             throw NSError(domain: "Yap", code: 10, userInfo: [NSLocalizedDescriptionKey: "A meeting is already being recorded."])
         }
-        guard !MeetingStore.isSessionLocked(sessionDirectory) else {
+        guard FileManager.default.fileExists(atPath: sessionDirectory.path) else {
+            throw NSError(domain: "Yap", code: 13, userInfo: [NSLocalizedDescriptionKey: "Meeting folder not found on disk."])
+        }
+        guard !MeetingStore.isSessionLocked(sessionDirectory),
+              let sessionLock = MeetingStore.acquireSessionLock(in: sessionDirectory)
+        else {
             throw NSError(domain: "Yap", code: 14, userInfo: [NSLocalizedDescriptionKey: "This meeting is already being recorded."])
         }
 
-        let info = try MeetingStore.inspectSessionForResume(in: sessionDirectory)
+        // Before anything else is written. Without its earlier audio the meeting is not continued:
+        // from here on the archives are replaced by what is in the chunks.
+        let unpacked: [URL], info: MeetingStore.ResumeInspection
+        do {
+            unpacked = try MeetingStore.unpackArchivedAudio(in: sessionDirectory, availableDiskBytes: availableDiskBytes)
+        } catch {
+            sessionLock.release()
+            throw error
+        }
+        do {
+            info = try MeetingStore.inspectSessionForResume(in: sessionDirectory)
+        } catch {
+            for url in unpacked { try? FileManager.default.removeItem(at: url) }
+            sessionLock.release()
+            throw error
+        }
         let resolvedCaptureMode = captureModeOverride ?? info.captureMode
         let resolvedLanguageMode = languageModeOverride ?? info.languageMode
-
-        let sessionLock = MeetingStore.acquireSessionLock(in: sessionDirectory)
-        let releaseLockOnFailure: () -> Void = {
-            sessionLock?.release()
-        }
 
         micRing.reset()
         sysRing.reset()
@@ -1801,22 +1892,31 @@ final class MeetingRecorder: @unchecked Sendable {
             directory: sessionDirectory.appendingPathComponent("mic", isDirectory: true),
             startingChunkIndex: info.micNextChunkIndex,
             existingSamples: info.micExistingFrames,
-            lastAnchorSessionSec: info.baseSeconds - 1.0
+            lastAnchorSessionSec: info.baseSeconds - 1.0,
+            availableDiskBytes: availableDiskBytes
         )
         let sysW = ChannelWriter(
             channel: .system,
             directory: sessionDirectory.appendingPathComponent("sys", isDirectory: true),
             startingChunkIndex: info.sysNextChunkIndex,
             existingSamples: info.sysExistingFrames,
-            lastAnchorSessionSec: info.baseSeconds - 1.0
+            lastAnchorSessionSec: info.baseSeconds - 1.0,
+            availableDiskBytes: availableDiskBytes
         )
+        // Silence left behind would pass for the earlier audio the next time.
+        let undo: () -> Void = {
+            micW.discard()
+            sysW.discard()
+            for url in unpacked { try? FileManager.default.removeItem(at: url) }
+            sessionLock.release()
+        }
 
-        let micCap = MeetingMicCapture(ringBuffer: micRing)
+        let micCap = MeetingMicCapture(ringBuffer: micRing, openForTesting: openMicForTesting)
         let mover = connect(micCap)
         do {
             try micCap.start()
         } catch {
-            releaseLockOnFailure()
+            undo()
             throw error
         }
 
@@ -1851,6 +1951,8 @@ final class MeetingRecorder: @unchecked Sendable {
                     try sysW.appendPreRollSilence(frames: sysPadFrames, sessionDir: sessionDirectory)
                 }
                 // Remove stale playback files so finalization/playback rebuilds the full extended meeting.
+                // Not the host's mix of a room, of which the chunks here are only this Mac's part.
+                guard !CollabSessionState.blocksLocalFinalize(sessionDirectory) else { return }
                 let fm = FileManager.default
                 try? fm.removeItem(at: sessionDirectory.appendingPathComponent("audio.m4a"))
                 try? fm.removeItem(at: sessionDirectory.appendingPathComponent("audio.wav"))
@@ -1860,8 +1962,8 @@ final class MeetingRecorder: @unchecked Sendable {
             if #available(macOS 14.2, *), let tap = activeTap as? CoreAudioProcessTapCapture {
                 tap.stop()
             }
-            releaseLockOnFailure()
-            throw error
+            undo()
+            throw error is LowDiskSpace ? MeetingStore.ResumeFailure.noRoom : error
         }
 
         let nowUptime = ProcessInfo.processInfo.systemUptime
@@ -2041,8 +2143,9 @@ final class MeetingRecorder: @unchecked Sendable {
         return (id, dir, duration)
     }
 
-    private func padChannelGap(channel: MeetingChannel, gapSeconds: Double) {
-        guard gapSeconds >= 0.02 else { return }
+    func padChannelGap(channel: MeetingChannel, gapSeconds: Double) {
+        let frames = Self.boundedGapFrames(seconds: gapSeconds)
+        guard gapSeconds >= 0.02, frames > 0 else { return }
         writerQueue.async { [weak self] in
             guard let self else { return }
             self.lock.lock()
@@ -2050,15 +2153,16 @@ final class MeetingRecorder: @unchecked Sendable {
             let elapsed = self.activeElapsedLocked(atUptime: ProcessInfo.processInfo.systemUptime)
             self.lock.unlock()
 
-            let frames = Int((gapSeconds * Self.targetSampleRate).rounded())
-            guard frames > 0 else { return }
-            if channel == .mic {
-                try? self.micWriter?.appendSilenceGap(frames: frames, sessionSeconds: elapsed, sessionDir: dir)
-            } else if channel == .system {
-                try? self.sysWriter?.appendSilenceGap(frames: frames, sessionSeconds: elapsed, sessionDir: dir)
+            do {
+                try (channel == .mic ? self.micWriter : self.sysWriter)?.appendSilenceGap(
+                    frames: frames, gapSeconds: gapSeconds, sessionSeconds: elapsed, sessionDir: dir)
+            } catch {
+                self.handleDiskFailure(error, doing: "Could not write meeting audio", sessionDir: dir)
             }
         }
     }
+
+    func waitUntilWrittenForTesting() { writerQueue.sync {} }
 
     /// Moves the recording to a microphone the user picked, or with `nil` gives the choice back.
     /// The session goes on: the capture opens the new one into the same ring, and the time that
@@ -2156,11 +2260,8 @@ final class MeetingRecorder: @unchecked Sendable {
         let nowCheck = ProcessInfo.processInfo.systemUptime
         if nowCheck - lastDiskSpaceCheckUptime >= 5.0 {
             lastDiskSpaceCheckUptime = nowCheck
-            if let freeBytes = Self.availableDiskBytes(at: sessionDir), freeBytes < Self.minFreeDiskBytes {
-                let freeGB = Double(freeBytes) / (1024.0 * 1024.0 * 1024.0)
-                handleDiskFailure(
-                    String(format: "Low disk space (%.1f GB free). Recording paused to protect your meeting.", freeGB),
-                    sessionDir: sessionDir)
+            if let freeBytes = availableDiskBytes(sessionDir), freeBytes < Self.minFreeDiskBytes {
+                handleDiskFailure(LowDiskSpace(freeBytes: freeBytes).localizedDescription, sessionDir: sessionDir)
                 return
             }
         }
@@ -2171,8 +2272,15 @@ final class MeetingRecorder: @unchecked Sendable {
                 ? max(0, preRollOffset + MeetingClock.seconds(from: baseHostTime, to: firstHT) - pausedHostOffset)
                 : sessionSeconds
             if dropped > 0 {
-                let padFrames = Int((Double(dropped) * Self.targetSampleRate / max(1.0, sr)).rounded())
-                try? micW.appendSilenceGap(frames: padFrames, sessionSeconds: anchorSec, sessionDir: sessionDir)
+                do {
+                    try micW.appendSilenceGap(
+                        frames: Self.boundedDroppedFrames(dropped: dropped, sampleRate: sr),
+                        gapSeconds: Self.droppedSeconds(dropped, sampleRate: sr),
+                        sessionSeconds: anchorSec, sessionDir: sessionDir)
+                } catch {
+                    handleDiskFailure(error, doing: "Could not write microphone audio", sessionDir: sessionDir)
+                    return
+                }
             }
             if !scratchDrain.isEmpty {
                 var s16 = micW.resampler.process(scratchDrain, sampleRate: sr)
@@ -2207,8 +2315,15 @@ final class MeetingRecorder: @unchecked Sendable {
                 ? max(0, preRollOffset + MeetingClock.seconds(from: baseHostTime, to: firstHT) - pausedHostOffset)
                 : sessionSeconds
             if dropped > 0 {
-                let padFrames = Int((Double(dropped) * Self.targetSampleRate / max(1.0, sr)).rounded())
-                try? sysW.appendSilenceGap(frames: padFrames, sessionSeconds: anchorSec, sessionDir: sessionDir)
+                do {
+                    try sysW.appendSilenceGap(
+                        frames: Self.boundedDroppedFrames(dropped: dropped, sampleRate: sr),
+                        gapSeconds: Self.droppedSeconds(dropped, sampleRate: sr),
+                        sessionSeconds: anchorSec, sessionDir: sessionDir)
+                } catch {
+                    handleDiskFailure(error, doing: "Could not write system audio", sessionDir: sessionDir)
+                    return
+                }
             }
             if !scratchDrain.isEmpty {
                 // Check raw tap buffer for exact bit-zero output (denied System Audio Recording TCC

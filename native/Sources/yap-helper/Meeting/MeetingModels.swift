@@ -1285,23 +1285,14 @@ enum MeetingStore {
         try appendAtomicLine(data, to: "live.jsonl", in: sessionDir, sync: false)
     }
 
-    static func readManifest(in sessionDir: URL) -> [MeetingManifestEvent] {
-        let url = sessionDir.appendingPathComponent("manifest.jsonl")
-        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return [] }
-        let decoder = JSONDecoder()
-        return text.split(separator: "\n", omittingEmptySubsequences: true).compactMap { line in
-            try? decoder.decode(MeetingManifestEvent.self, from: Data(line.utf8))
-        }
-    }
-
     static func readLiveSegments(in sessionDir: URL) -> [MeetingSegment] {
         let url = sessionDir.appendingPathComponent("live.jsonl")
-        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return [] }
+        guard let data = readBoundedData(at: url, maxBytes: ReadLimit.live) else { return [] }
         let decoder = JSONDecoder()
         var orderedIds: [String] = []
         var byId: [String: MeetingSegment] = [:]
-        for line in text.split(separator: "\n", omittingEmptySubsequences: true) {
-            guard let seg = try? decoder.decode(MeetingSegment.self, from: Data(line.utf8)) else { continue }
+        for line in data.split(separator: 0x0A) {
+            guard let seg = try? decoder.decode(MeetingSegment.self, from: Data(line)) else { continue }
             if byId[seg.id] == nil { orderedIds.append(seg.id) }
             byId[seg.id] = seg
         }
@@ -1538,7 +1529,7 @@ enum MeetingStore {
 
     static func loadSummary(in sessionDir: URL) -> MeetingSessionRecord? {
         let url = sessionDir.appendingPathComponent("summary.json")
-        guard let data = try? Data(contentsOf: url) else { return nil }
+        guard let data = readBoundedData(at: url, maxBytes: ReadLimit.summary) else { return nil }
         guard var rec = try? JSONDecoder().decode(MeetingSessionRecord.self, from: data) else { return nil }
         rec.directoryPath = sessionDir.path
         return rec
@@ -1546,7 +1537,7 @@ enum MeetingStore {
 
     static func loadTranscript(in sessionDir: URL) -> MeetingTranscriptDocument? {
         let url = sessionDir.appendingPathComponent("transcript.json")
-        guard let data = try? Data(contentsOf: url) else { return nil }
+        guard let data = readBoundedData(at: url, maxBytes: ReadLimit.transcript) else { return nil }
         return try? JSONDecoder().decode(MeetingTranscriptDocument.self, from: data)
     }
 
@@ -1606,7 +1597,7 @@ enum MeetingStore {
                 }
                 records.append(rec)
             } else {
-                let events = readManifest(in: dir)
+                let events = readManifestOutline(in: dir)
                 guard case .sessionStart(let id, let startTitle, let createdAt, let mode, let lang, _) = events.first else {
                     continue
                 }
@@ -1614,13 +1605,13 @@ enum MeetingStore {
                 let liveRecording = isLive || (daemonActive != nil && id == daemonActive)
                 var endedAt: String?
                 var duration = 0.0
-                var micFrames: Int64 = 0
-                var sysFrames: Int64 = 0
+                // Where the last chunk ends, not how much all of them hold: only the last ones of a
+                // manifest that is too long are read, and a resumed meeting may name a stretch twice.
+                var recordedFrames: Int64 = 0
                 for event in events {
                     switch event {
                     case .chunkClosed(let rec):
-                        if rec.channel == .mic { micFrames += rec.frameCount }
-                        else if rec.channel == .system { sysFrames += rec.frameCount }
+                        recordedFrames = max(recordedFrames, rec.startSampleIndex.addingReportingOverflow(rec.frameCount).partialValue)
                     case .sessionEnd(let end, let dur):
                         endedAt = end
                         duration = dur
@@ -1629,7 +1620,7 @@ enum MeetingStore {
                     }
                 }
                 if duration <= 0 {
-                    duration = Double(max(micFrames, sysFrames)) / 16_000.0
+                    duration = Double(recordedFrames) / 16_000.0
                 }
                 let status: MeetingSessionStatus
                 if liveRecording {
@@ -1715,6 +1706,8 @@ enum MeetingStore {
         if hasSpeech { return false }
         let memNotes = inMemoryNotes.trimmingCharacters(in: .whitespacesAndNewlines)
         if !memNotes.isEmpty { return false }
+        // Notes too long to be read are still notes, and an empty session is deleted for good.
+        if isOversized(sessionDir.appendingPathComponent("notes.md"), maxBytes: ReadLimit.notes) { return false }
         let diskNotes = loadNotes(in: sessionDir).trimmingCharacters(in: .whitespacesAndNewlines)
         return diskNotes.isEmpty
     }
@@ -1834,6 +1827,7 @@ enum MeetingStore {
     /// Inspects an existing meeting directory on disk (completed or interrupted), repairs any
     /// unclosed WAV chunk headers, and computes safe continuation chunk indices and sample counts
     /// so new audio appends cleanly without overwriting prior chunks or losing channel alignment.
+    /// Throws `ResumeFailure` for a folder with more files than any recording makes.
     static func inspectSessionForResume(in sessionDir: URL) throws -> ResumeInspection {
         let fm = FileManager.default
         guard fm.fileExists(atPath: sessionDir.path) else {
@@ -1846,7 +1840,10 @@ enum MeetingStore {
         let folder = try SessionFolder.create(at: sessionDir)
         for name in ["mic", "sys"] { try folder.makeSubfolder(name) }
 
-        let events = readManifest(in: sessionDir)
+        let micFiles = try channelFilesForResume(in: micDir)
+        let sysFiles = try channelFilesForResume(in: sysDir)
+        let events = readManifestOutline(in: sessionDir)
+        let closed = closedChunkNames(in: events)
         var id = sessionDir.lastPathComponent
         var title = MeetingFormatting.defaultTitle()
         var captureMode: MeetingCaptureMode = .dualChannel
@@ -1870,37 +1867,21 @@ enum MeetingStore {
             title = overrideTitle
         }
 
-        func scanChannel(_ dir: URL) -> (nextChunkIndex: Int, existingFrames: Int64) {
-            guard let entries = try? fm.contentsOfDirectory(
-                at: dir, includingPropertiesForKeys: [.fileSizeKey], options: [.skipsHiddenFiles])
-            else { return (0, 0) }
-            let wavs = entries
-                .filter { $0.pathExtension.lowercased() == "wav" }
-                .sorted { $0.lastPathComponent < $1.lastPathComponent }
-            var maxIdx = -1
-            var totalFrames: Int64 = 0
-            for url in wavs {
-                PCM16WAVFile.repairHeaderIfNeeded(at: url)
-                let stem = url.deletingPathExtension().lastPathComponent
-                if let parsed = Int(stem), parsed > maxIdx {
-                    maxIdx = parsed
-                }
-                if let attrs = try? fm.attributesOfItem(atPath: url.path),
-                   let size = attrs[.size] as? NSNumber
-                {
-                    let bytes = max(0, size.int64Value - Int64(PCM16WAVFile.headerSize))
-                    totalFrames += bytes / Int64(PCM16WAVFile.bytesPerSample)
-                }
-            }
-            let nextIdx = max(maxIdx + 1, wavs.count)
-            return (nextIdx, totalFrames)
+        func scanChannel(_ dir: URL, _ files: ChannelFiles, closed: Set<String>) -> (nextChunkIndex: Int, existingFrames: Int64) {
+            repairUnclosedChunks(files.names, in: dir, closed: closed)
+            let totalFrames = files.names.reduce(Int64(0)) { $0 + wavFrames(at: dir.appendingPathComponent($1)) }
+            return (nextChunkIndex(after: files.names, closed: closed), totalFrames)
         }
 
-        let micScan = scanChannel(micDir)
-        let sysScan = scanChannel(sysDir)
+        let micScan = scanChannel(micDir, micFiles, closed: closed["mic"] ?? [])
+        let sysScan = scanChannel(sysDir, sysFiles, closed: closed["sys"] ?? [])
         let rawFrames = max(micScan.existingFrames, sysScan.existingFrames)
         let archivedSec = existingDoc?.metrics.durationSeconds ?? 0
         let baseSeconds = rawFrames > 0 ? (Double(rawFrames) / 16_000.0) : max(0, archivedSec)
+        // Silence is written for as long as this says when the audio itself is gone.
+        guard baseSeconds.isFinite, rawFrames > 0 || baseSeconds <= maxResumedSilenceSeconds else {
+            throw ResumeFailure.tooLong
+        }
         let baseFrames = rawFrames > 0 ? rawFrames : Int64((baseSeconds * 16_000.0).rounded())
 
         let existingSegments: [MeetingSegment]
@@ -2571,7 +2552,7 @@ enum MeetingStore {
 
     static func loadSpeakerEmbeddings(in sessionDir: URL) -> [String: [Float]] {
         let url = sessionDir.appendingPathComponent("embeddings.json")
-        guard let data = try? Data(contentsOf: url),
+        guard let data = readBoundedData(at: url, maxBytes: ReadLimit.embeddings),
               let map = try? JSONDecoder().decode([String: [Float]].self, from: data)
         else { return [:] }
         return map
@@ -2595,7 +2576,7 @@ enum MeetingStore {
     /// Loads user-jotted scratchpad notes (`notes.md`) for a meeting session, if any.
     static func loadNotes(in sessionDir: URL) -> String {
         let url = sessionDir.appendingPathComponent("notes.md")
-        return (try? String(contentsOf: url, encoding: .utf8)) ?? ""
+        return readBoundedString(at: url, maxBytes: ReadLimit.notes) ?? ""
     }
 
     /// Atomically saves user-jotted scratchpad notes (`notes.md`) for a meeting session.
@@ -2632,7 +2613,7 @@ enum MeetingStore {
 
     static func loadGeneratedTitle(in sessionDir: URL) -> MeetingGeneratedTitle? {
         let url = sessionDir.appendingPathComponent(MeetingGeneratedTitle.fileName)
-        guard let data = try? Data(contentsOf: url),
+        guard let data = readBoundedData(at: url, maxBytes: ReadLimit.title),
               let g = try? JSONDecoder().decode(MeetingGeneratedTitle.self, from: data),
               !g.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         else { return nil }
@@ -2660,15 +2641,19 @@ enum MeetingStore {
 
     static func loadTitleOverride(in sessionDir: URL) -> String? {
         let url = sessionDir.appendingPathComponent("title.txt")
-        guard let raw = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+        guard let raw = readBoundedString(at: url, maxBytes: ReadLimit.title) else { return nil }
         let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         return clean.isEmpty ? nil : clean
     }
 
     /// Scans for sessions left unfinished after a crash (`SIGKILL` / power loss) or daemon shutdown,
-    /// repairs any truncated 16 kHz Int16 PCM WAV chunk headers to exact whole frames, and returns
-    /// the session directories ready for recovery finalization. Never touches actively recording
-    /// sessions (protected by both `excludingIds` / `state.json` and `recording.lock`).
+    /// repairs the 16 kHz Int16 PCM WAV chunks that were never closed to exact whole frames, and
+    /// returns the session directories ready for recovery finalization. Never touches actively
+    /// recording sessions (protected by both `excludingIds` / `state.json` and `recording.lock`).
+    ///
+    /// Reads every session's transcript, so never call it on the main thread. How much is read and
+    /// repaired in one folder is bounded; one with runaway chunks is returned as it is, for
+    /// `healRunawayChunks`.
     static func recoverInterruptedSessions(
         root: URL = rootDirectory,
         excludingIds: Set<String> = []
@@ -2687,25 +2672,30 @@ enum MeetingStore {
         for dir in dirs {
             guard (try? dir.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { continue }
             if excluded.contains(dir.lastPathComponent) || isSessionLocked(dir) { continue }
-            guard loadTranscript(in: dir) == nil else { continue }
+            // One too long to be read is still there, and must not be replaced by a new one.
+            guard loadTranscript(in: dir) == nil,
+                  !isOversized(dir.appendingPathComponent("transcript.json"), maxBytes: ReadLimit.transcript)
+            else { continue }
             // A room session upgraded to (or being upgraded to) the host's final package must never
             // be re-finalized from this Mac's partial audio.
             if CollabSessionState.blocksLocalFinalize(dir) { continue }
-            let events = readManifest(in: dir)
+            let events = readManifestOutline(in: dir)
             guard case .sessionStart(let id, _, _, _, _, _) = events.first else { continue }
             if excluded.contains(id) { continue }
+            // Held while its files are repaired: the user may be about to continue this very meeting.
+            guard let lock = acquireSessionLock(in: dir) else { continue }
+            defer { lock.release() }
             // Repair any unclosed/truncated WAV headers in mic/, sys/ and streamed peers/<uuid>/(sys/).
             var subDirs = ["mic", "sys"]
             for (peerId, _) in MeetingCollabSessionLayout.peerDirectories(in: dir) {
                 subDirs.append("peers/\(peerId)")
                 subDirs.append("peers/\(peerId)/sys")
             }
+            let closed = closedChunkNames(in: events)
             for sub in subDirs {
                 let subDir = dir.appendingPathComponent(sub, isDirectory: true)
-                guard let files = try? fm.contentsOfDirectory(at: subDir, includingPropertiesForKeys: nil) else { continue }
-                for file in files where file.pathExtension.lowercased() == "wav" {
-                    PCM16WAVFile.repairHeaderIfNeeded(at: file)
-                }
+                guard let files = channelFiles(in: subDir), files.isComplete, !files.isRunaway else { continue }
+                repairUnclosedChunks(files.names, in: subDir, closed: closed[sub] ?? [])
             }
             recoverable.append(dir)
         }
@@ -2726,11 +2716,496 @@ enum MeetingStore {
     }
 }
 
+// MARK: - Bounded Reads
+
+extension MeetingStore {
+    /// The most that is read of each file in a session folder. Far more than a day of talking needs, and
+    /// little enough that one damaged folder cannot stop alo from opening or listing the others.
+    enum ReadLimit {
+        static let summary = 2 << 20
+        static let transcript = 32 << 20
+        static let embeddings = 32 << 20
+        static let notes = 8 << 20
+        static let live = 16 << 20
+        static let title = 64 << 10
+        static let manifest = 32 << 20
+        /// One line of `manifest.jsonl`. A longer one is skipped.
+        fileprivate static let manifestLine = 1 << 20
+        fileprivate static let manifestHead = 64 << 10
+        fileprivate static let manifestTail = 256 << 10
+    }
+
+    /// A plain file and its size when it was opened. Nil when there is none, or it is something else.
+    private static func openPlainFile(_ url: URL) -> (handle: FileHandle, size: Int)? {
+        // Non-blocking: a pipe in its place would be waited for.
+        let file = open(url.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
+        guard file >= 0 else { return nil }
+        let handle = FileHandle(fileDescriptor: file, closeOnDealloc: true)
+        var info = stat()
+        guard fstat(file, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return nil }
+        return (handle, Int(info.st_size))
+    }
+
+    /// The whole of a file no longer than `maxBytes`. Nil when it is longer, which is logged and found
+    /// out before any of it is read, or when it cannot be read.
+    static func readBoundedData(at url: URL, maxBytes: Int) -> Data? {
+        guard let (handle, size) = openPlainFile(url) else { return nil }
+        guard size <= maxBytes else {
+            OversizedFiles.shared.note(url, size: size)
+            return nil
+        }
+        do { return try handle.read(upToCount: size) ?? Data() } catch { return nil }
+    }
+
+    /// `readBoundedData` as UTF-8. Nil as well when it is not.
+    static func readBoundedString(at url: URL, maxBytes: Int) -> String? {
+        readBoundedData(at: url, maxBytes: maxBytes).flatMap { String(data: $0, encoding: .utf8) }
+    }
+
+    /// Whether there is a file that `readBoundedData` refuses for its length. Such a file is not a
+    /// missing one: ask before replacing or deleting something on the strength of a nil.
+    static func isOversized(_ url: URL, maxBytes: Int) -> Bool {
+        var info = stat()
+        return stat(url.path, &info) == 0 && info.st_mode & S_IFMT == S_IFREG && info.st_size > off_t(maxBytes)
+    }
+
+    /// Lists are read again and again, so each file is logged once.
+    private final class OversizedFiles: @unchecked Sendable {
+        static let shared = OversizedFiles()
+        private let lock = NSLock()
+        private var noted: Set<String> = []
+
+        func note(_ url: URL, size: Int) {
+            guard lock.withLock({ noted.insert(url.path).inserted }) else { return }
+            let session = url.deletingLastPathComponent().lastPathComponent
+            Log.info("meeting: \(url.lastPathComponent) of \(session) is too long to be read (\(size) bytes)")
+        }
+    }
+
+    // MARK: Manifest
+
+    /// Every event of a session, but not the records of chunks with nothing in them: those say nothing,
+    /// and a runaway recorder has left millions. Goes through the file a block at a time, so its
+    /// length does not matter for memory. Still takes a second for several hundred MB; to list or
+    /// recover sessions use `readManifestOutline`.
+    static func readManifest(in sessionDir: URL) -> [MeetingManifestEvent] {
+        let url = sessionDir.appendingPathComponent("manifest.jsonl")
+        guard let (handle, size) = openPlainFile(url) else { return [] }
+        let decoder = JSONDecoder()
+        var events: [MeetingManifestEvent] = []
+        var kept = 0
+        let isWhole = forEachLine(of: handle.fileDescriptor) { line in
+            guard !isEmptyChunkRecord(line) else { return true }
+            // Past the limit only the chunks are left out: what must stay out of a transcript is in here too.
+            if kept > ReadLimit.manifest, isChunkRecord(line) { return true }
+            kept += line.count
+            guard kept <= 2 * ReadLimit.manifest else { return false }
+            if let event = try? decoder.decode(MeetingManifestEvent.self, from: Data(line)) { events.append(event) }
+            return true
+        }
+        if !isWhole {
+            OversizedFiles.shared.note(url, size: size)
+            if let end = lastEvents(of: handle, size: size).last(where: \.isSessionEnd) { events.append(end) }
+        }
+        return events
+    }
+
+    /// `readManifest`, but of a file that is too long only how it starts and its last events: enough to
+    /// say which session it is, how long it went on and whether it was ended.
+    static func readManifestOutline(in sessionDir: URL) -> [MeetingManifestEvent] {
+        let url = sessionDir.appendingPathComponent("manifest.jsonl")
+        guard let (handle, size) = openPlainFile(url) else { return [] }
+        guard size > ReadLimit.manifest else { return readManifest(in: sessionDir) }
+        OversizedFiles.shared.note(url, size: size)
+        guard let head = try? handle.read(upToCount: ReadLimit.manifestHead),
+              let first = head.split(separator: 0x0A, maxSplits: 1).first,
+              let start = try? JSONDecoder().decode(MeetingManifestEvent.self, from: Data(first))
+        else { return [] }
+        return [start] + lastEvents(of: handle, size: size)
+    }
+
+    private static func lastEvents(of handle: FileHandle, size: Int) -> [MeetingManifestEvent] {
+        let from = max(0, size - ReadLimit.manifestTail)
+        guard (try? handle.seek(toOffset: UInt64(from))) != nil,
+              let tail = try? handle.read(upToCount: ReadLimit.manifestTail)
+        else { return [] }
+        let decoder = JSONDecoder()
+        // What is left of the line it begins in does not decode.
+        return tail.split(separator: 0x0A).compactMap { try? decoder.decode(MeetingManifestEvent.self, from: Data($0)) }
+    }
+
+    /// Hands each line of an open file to `body`, which returns false to stop. False when it was
+    /// stopped, or the file could not be read to its end.
+    private static func forEachLine(of file: Int32, _ body: (UnsafeRawBufferPointer) -> Bool) -> Bool {
+        let buffer = UnsafeMutableRawBufferPointer.allocate(byteCount: ReadLimit.manifestLine, alignment: 1)
+        defer { buffer.deallocate() }
+        guard let base = buffer.baseAddress else { return false }
+        var filled = 0
+        var isTooLong = false
+        while true {
+            let got = Darwin.read(file, base + filled, buffer.count - filled)
+            if got < 0, errno == EINTR { continue }
+            guard got >= 0 else { return false }
+            guard got > 0 else {
+                return filled == 0 || body(UnsafeRawBufferPointer(start: base, count: filled))
+            }
+            let end = filled + got
+            var start = 0
+            while let newline = memchr(base + start, 0x0A, end - start) {
+                let stop = base.distance(to: newline)
+                if isTooLong {
+                    isTooLong = false
+                } else if stop > start, !body(UnsafeRawBufferPointer(start: base + start, count: stop - start)) {
+                    return false
+                }
+                start = stop + 1
+            }
+            filled = end - start
+            if filled == buffer.count { isTooLong = true }
+            if isTooLong { filled = 0 } else if start > 0, filled > 0 { memmove(base, base + start, filled) }
+        }
+    }
+
+    private static let chunkRecordStart = Array(#"{"chunkClosed":"#.utf8)
+    private static let nothingInIt = Array(#""frameCount":0,"#.utf8)
+
+    /// Told from the bytes `appendManifestEvent` writes: decoding millions of them would take minutes.
+    private static func isEmptyChunkRecord(_ line: UnsafeRawBufferPointer) -> Bool {
+        isChunkRecord(line) && memmem(line.baseAddress!, line.count, nothingInIt, nothingInIt.count) != nil
+    }
+
+    private static func isChunkRecord(_ line: UnsafeRawBufferPointer) -> Bool {
+        line.count > chunkRecordStart.count
+            && memcmp(line.baseAddress!, chunkRecordStart, chunkRecordStart.count) == 0
+    }
+
+    // MARK: Chunk files
+
+    /// The WAV files of one channel, in the order they were recorded.
+    struct ChannelFiles {
+        var names: [String] = []
+        /// False when there are more files than any recording makes, and only some are in `names`.
+        var isComplete = true
+        /// Thousands of files with nothing in them, which older versions made while filling a gap.
+        var isRunaway = false
+    }
+
+    /// Two weeks of one-minute chunks.
+    static let maxChannelFiles = 20_000
+    static let runawayEmptyFiles = 2_000
+
+    /// Nil when the folder is there and cannot be looked into, which is not the same as empty.
+    static func channelFiles(in dir: URL, limit: Int = maxChannelFiles) -> ChannelFiles? {
+        guard let stream = opendir(dir.path) else { return errno == ENOENT ? ChannelFiles() : nil }
+        defer { closedir(stream) }
+        var files = ChannelFiles()
+        var seen = 0
+        while true {
+            errno = 0
+            guard let entry = readdir(stream) else {
+                if errno != 0 { return nil }
+                break
+            }
+            guard seen < limit else {
+                files.isComplete = false
+                break
+            }
+            seen += 1
+            let name = withUnsafeBytes(of: &entry.pointee.d_name) {
+                String(decoding: $0.prefix(Int(entry.pointee.d_namlen)), as: UTF8.self)
+            }
+            // alo hides what it has not finished writing.
+            if !name.hasPrefix("."), (name as NSString).pathExtension.lowercased() == "wav" { files.names.append(name) }
+        }
+        if files.names.count > runawayEmptyFiles {
+            var empty = 0
+            for name in files.names where isEmptyChunk(name, in: dirfd(stream)) {
+                empty += 1
+                guard empty <= runawayEmptyFiles else {
+                    files.isRunaway = true
+                    break
+                }
+            }
+        }
+        // By number: a seventh digit sorts before six of them.
+        files.names = files.names.map { (chunkNumber($0) ?? -1, $0) }.sorted { $0 < $1 }.map(\.1)
+        return files
+    }
+
+    private static func chunkNumber(_ name: String) -> Int? { Int((name as NSString).deletingPathExtension) }
+
+    /// A plain file of this user's that is a WAV header and not one sample.
+    private static func isEmptyChunk(_ name: String, in folder: Int32) -> Bool {
+        var info = stat()
+        return fstatat(folder, name, &info, AT_SYMLINK_NOFOLLOW) == 0 && info.st_mode & S_IFMT == S_IFREG
+            && info.st_size == off_t(PCM16WAVFile.headerSize) && info.st_nlink == 1 && info.st_uid == geteuid()
+    }
+
+    private static func wavFrames(at url: URL) -> Int64 {
+        var info = stat()
+        guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return 0 }
+        return max(0, Int64(info.st_size) - Int64(PCM16WAVFile.headerSize)) / Int64(PCM16WAVFile.bytesPerSample)
+    }
+
+    /// The chunks the manifest says were closed, by the folder they are in (`mic`, `peers/<id>/sys`).
+    private static func closedChunkNames(in events: [MeetingManifestEvent]) -> [String: Set<String>] {
+        var names: [String: Set<String>] = [:]
+        for event in events {
+            let folder: String, record: MeetingChunkRecord
+            switch event {
+            case .chunkClosed(let closed):
+                (folder, record) = (closed.channel == .system ? "sys" : "mic", closed)
+            case .peerChunk(let closed):
+                guard let peer = closed.validatedPeerId else { continue }
+                (folder, record) = ("peers/\(peer)" + (closed.channel == .system ? "/sys" : ""), closed)
+            default: continue
+            }
+            names[folder, default: []].insert((record.filename as NSString).lastPathComponent)
+        }
+        return names
+    }
+
+    /// The first number that no file has, and that the manifest does not use for one that is gone.
+    private static func nextChunkIndex(after names: [String], closed: Set<String>) -> Int {
+        max((names + closed).compactMap { chunkNumber($0) }.max() ?? -1, names.count - 1) + 1
+    }
+
+    /// How many chunks at the end of a channel are always looked at, and how many at most.
+    private static let repairedTailFiles = 8
+    private static let maxRepairedFiles = 512
+
+    /// Repairs the chunks that a crash may have left open: the newest, and those the manifest does not
+    /// say were closed. The others got their header when they were closed.
+    private static func repairUnclosedChunks(_ names: [String], in dir: URL, closed: Set<String>) {
+        let sealed = names.dropLast(repairedTailFiles).filter { !closed.contains($0) }
+        for name in (sealed + names.suffix(repairedTailFiles)).suffix(maxRepairedFiles) {
+            PCM16WAVFile.repairHeaderIfNeeded(at: dir.appendingPathComponent(name))
+        }
+    }
+
+    // MARK: Runaway folders
+
+    static func hasRunawayChunks(in sessionDir: URL) -> Bool {
+        ["mic", "sys"].contains { channelFiles(in: sessionDir.appendingPathComponent($0, isDirectory: true))?.isRunaway == true }
+    }
+
+    /// Removes the empty chunks of a session that has thousands of them, and their lines from a manifest
+    /// that has become too long. Nothing with a sample in it is touched, and it can be stopped at any
+    /// point. Holds the recording lock, or a chunk that was just begun would look empty too. May take
+    /// minutes: never on the main thread. Returns how many files it removed.
+    @discardableResult
+    static func healRunawayChunks(in sessionDir: URL) -> Int {
+        guard !TestDataGuard.refusesToTouch(sessionDir), hasRunawayChunks(in: sessionDir),
+              let lock = acquireSessionLock(in: sessionDir)
+        else { return 0 }
+        defer { lock.release() }
+        var removed = 0
+        for sub in ["mic", "sys"] {
+            let dir = sessionDir.appendingPathComponent(sub, isDirectory: true)
+            guard channelFiles(in: dir)?.isRunaway == true else { continue }
+            removed += removeEmptyChunks(in: dir)
+        }
+        compactManifest(in: sessionDir)
+        Log.info("meeting: removed \(removed) empty audio files from \(sessionDir.lastPathComponent)")
+        return removed
+    }
+
+    private static func removeEmptyChunks(in dir: URL) -> Int {
+        let folder = open(dir.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard folder >= 0 else { return 0 }
+        defer { close(folder) }
+        var removed = 0
+        while true {
+            // Names first, then the files: a folder that changes while it is read leaves some out.
+            let copy = openat(folder, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+            guard copy >= 0 else { return removed }
+            guard let stream = fdopendir(copy) else {
+                close(copy)
+                return removed
+            }
+            var batch: [String] = []
+            while batch.count < maxChannelFiles, let entry = readdir(stream) {
+                let name = withUnsafeBytes(of: &entry.pointee.d_name) {
+                    String(decoding: $0.prefix(Int(entry.pointee.d_namlen)), as: UTF8.self)
+                }
+                guard MeetingCollabSessionLayout.safeChunkFilename(name) == name, isEmptyChunk(name, in: folder) else { continue }
+                batch.append(name)
+            }
+            closedir(stream)
+            let gone = batch.reduce(0) { $0 + (unlinkat(folder, $1, 0) == 0 ? 1 : 0) }
+            removed += gone
+            guard gone > 0 else { return removed }
+        }
+    }
+
+    /// Leaves the lines of empty chunks out of a manifest that is too long. Everything else stays as it
+    /// was written, or the file is not replaced at all.
+    private static func compactManifest(in sessionDir: URL) {
+        let url = sessionDir.appendingPathComponent("manifest.jsonl")
+        guard isOversized(url, maxBytes: ReadLimit.manifest), let (handle, size) = openPlainFile(url),
+              let folder = try? SessionFolder(sessionDir)
+        else { return }
+        var kept = Data()
+        let isWhole = forEachLine(of: handle.fileDescriptor) { line in
+            guard !isEmptyChunkRecord(line) else { return true }
+            kept.append(contentsOf: line)
+            kept.append(0x0A)
+            return kept.count <= ReadLimit.manifest
+        }
+        // A name may have been given to a speaker meanwhile.
+        guard isWhole, !kept.isEmpty, (try? folder.size(of: "manifest.jsonl")) == Int64(size) else { return }
+        try? folder.write(kept, to: "manifest.jsonl")
+    }
+}
+
+private extension MeetingManifestEvent {
+    var isSessionEnd: Bool { if case .sessionEnd = self { true } else { false } }
+}
+
+// MARK: - Continuing a Meeting
+
+extension MeetingStore {
+    enum ResumeFailure: LocalizedError, Equatable {
+        case runawayChunks
+        case tooLong
+        case earlierAudioUnreadable
+        case noRoom
+
+        var errorDescription: String? {
+            switch self {
+            case .runawayChunks: "This meeting’s audio folder is damaged, so it was not continued. Start a new recording instead."
+            case .tooLong: "This meeting is too long to continue. Start a new recording instead."
+            case .earlierAudioUnreadable:
+                "The earlier audio of this meeting could not be read, so it was not continued. Nothing was changed."
+            case .noRoom: "There is not enough free disk space to continue this meeting. Nothing was changed."
+            }
+        }
+    }
+
+    /// The longest meeting without any audio left that can be continued: 1.4 GB of silence.
+    private static let maxResumedSilenceSeconds = 12.0 * 3600
+
+    private static func channelFilesForResume(in dir: URL) throws -> ChannelFiles {
+        guard let files = channelFiles(in: dir) else { throw ResumeFailure.earlierAudioUnreadable }
+        guard !files.isRunaway else { throw ResumeFailure.runawayChunks }
+        guard files.isComplete else { throw ResumeFailure.tooLong }
+        return files
+    }
+
+    /// The slow part of continuing a meeting, for the background: what is left for `MeetingRecorder.resume`
+    /// is quick. Failures are left for it to find and tell. Returns the files it made, to be given to
+    /// `discardUnusedPreparation` afterwards.
+    static func prepareForResume(in sessionDir: URL) -> [URL] {
+        healRunawayChunks(in: sessionDir)
+        guard !isSessionLocked(sessionDir), let lock = acquireSessionLock(in: sessionDir) else { return [] }
+        defer { lock.release() }
+        return (try? unpackArchivedAudio(in: sessionDir)) ?? []
+    }
+
+    /// Takes back `prepareForResume` when the meeting was not continued after all. The archives they were
+    /// made from are still there: only a recording that has begun removes any, and it holds the lock.
+    static func discardUnusedPreparation(_ files: [URL], in sessionDir: URL) {
+        guard !files.isEmpty, let lock = acquireSessionLock(in: sessionDir) else { return }
+        defer { lock.release() }
+        guard MeetingStorageTier.hasArchivedAudio(in: sessionDir) else { return }
+        for file in files { try? FileManager.default.removeItem(at: file) }
+    }
+
+    /// Turns the compressed audio of an archived meeting back into a WAV chunk for each channel that has
+    /// none left. A resumed meeting is finalized from its chunks, and its archives are replaced by
+    /// what is in them, so without this the earlier audio would become silence. A meeting with one
+    /// microphone has only `audio.m4a`.
+    ///
+    /// Throws when any of it cannot be decoded to its end and read back, and then leaves nothing behind.
+    /// The archives stay either way. The caller holds the recording lock. Returns the new files.
+    @discardableResult
+    static func unpackArchivedAudio(
+        in sessionDir: URL, availableDiskBytes: (URL) -> Int64? = { MeetingRecorder.availableDiskBytes(at: $0) }
+    ) throws -> [URL] {
+        guard !AmbientVault.refusesPlaintext("recording", in: sessionDir) else { throw AmbientVaultError.plaintextRefused }
+        let micDir = sessionDir.appendingPathComponent("mic", isDirectory: true)
+        let sysDir = sessionDir.appendingPathComponent("sys", isDirectory: true)
+        func hasSound(_ dir: URL) throws -> Bool {
+            try channelFilesForResume(in: dir).names.contains { wavFrames(at: dir.appendingPathComponent($0)) > 0 }
+        }
+        /// One this small holds no sound (see `hasUsablePlaybackAudio`).
+        func archive(_ name: String) -> URL? {
+            let url = sessionDir.appendingPathComponent(name)
+            var info = stat()
+            guard stat(url.path, &info) == 0, info.st_size > (name.hasSuffix(".wav") ? 44 : 256) else { return nil }
+            return url
+        }
+        let hasMic = try hasSound(micDir), hasSys = try hasSound(sysDir)
+        let sysArchive = archive(MeetingStorageTier.sysArchiveName)
+        var sources: [(from: URL, channel: MeetingChannel, to: URL)] = []
+        if !hasMic {
+            // The playback file is a mix, and only the microphone's when there is nothing else in it.
+            let playback = hasSys || sysArchive != nil ? nil : archive("audio.m4a") ?? archive("audio.wav")
+            if let source = archive(MeetingStorageTier.micArchiveName) ?? playback { sources.append((source, .mic, micDir)) }
+        }
+        if !hasSys, let sysArchive { sources.append((sysArchive, .system, sysDir)) }
+        guard !sources.isEmpty else { return [] }
+
+        let needed = sources.reduce(0.0) { $0 + (MeetingStorageTier.audioDurationSeconds(of: $1.from) ?? 0) * 32_000 }
+        if let free = availableDiskBytes(sessionDir), Double(free) - needed < Double(MeetingRecorder.minFreeDiskBytes) {
+            throw ResumeFailure.noRoom
+        }
+        let closed = closedChunkNames(in: readManifestOutline(in: sessionDir))
+        var made: [URL] = []
+        do {
+            for source in sources {
+                let folder = source.channel == .system ? "sys" : "mic"
+                try SessionFolder.create(at: sessionDir).makeSubfolder(folder)
+                // A name the manifest has not used: it says when each of those was recorded.
+                let index = nextChunkIndex(
+                    after: try channelFilesForResume(in: source.to).names, closed: closed[folder] ?? [])
+                let url = source.to.appendingPathComponent(String(format: "%06d.wav", index))
+                let frames = try unpack(source.from, to: url)
+                made.append(url)
+                try appendManifestEvent(.chunkClosed(MeetingChunkRecord(
+                    channel: source.channel, index: index, filename: url.lastPathComponent, startSampleIndex: 0,
+                    frameCount: frames, sampleRate: 16_000, anchors: [])), in: sessionDir)
+            }
+        } catch {
+            for url in made { try? FileManager.default.removeItem(at: url) }
+            Log.info("meeting: the archive of \(sessionDir.lastPathComponent) could not be unpacked: \(error.localizedDescription)")
+            throw ResumeFailure.earlierAudioUnreadable
+        }
+        return made
+    }
+
+    /// Under a hidden name until it is whole, so a crash cannot leave half of it to pass for all.
+    private static func unpack(_ source: URL, to url: URL) throws -> Int64 {
+        let unreadable = MeetingAudioTrack.Failure.unreadable(source.lastPathComponent)
+        let staged = url.deletingLastPathComponent().appendingPathComponent(".\(url.lastPathComponent).unpacking")
+        defer { try? FileManager.default.removeItem(at: staged) }
+        let wav = try PCM16WAVFile(creating: staged)
+        try MeetingStorageTier.decodeAudioFileTo16kMono(at: source) { try wav.append(floats: Array($0)) }
+        wav.close(sync: true)
+        let folder = open(url.deletingLastPathComponent().path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard folder >= 0 else { throw unreadable }
+        defer { close(folder) }
+        let written = try PCM16WAVFile.examine(staged.lastPathComponent, in: folder)
+        guard wav.framesWritten > 0, Int64(written.frames) == wav.framesWritten, !written.wasRepaired else { throw unreadable }
+        guard renameatx_np(folder, staged.lastPathComponent, folder, url.lastPathComponent, UInt32(RENAME_EXCL)) == 0 else {
+            throw SessionFolder.Failure.io(errno)
+        }
+        return wav.framesWritten
+    }
+}
+
 // MARK: - Crash-Resilient 16 kHz Mono Int16 WAV Chunk Writer/Reader
 
 /// Streams 16 kHz mono Int16 PCM samples directly to disk with bounded memory, updating the
 /// RIFF/WAVE header on close and supporting header repair after an unclean `SIGKILL`.
 final class PCM16WAVFile {
+    enum Failure: LocalizedError, Equatable {
+        /// Something was to be written after `close`.
+        case closed
+
+        var errorDescription: String? { "The recording file was already closed." }
+    }
+
     static let headerSize = 44
     static let bytesPerSample = 2
 
@@ -2750,8 +3225,11 @@ final class PCM16WAVFile {
         self.handle = handle
     }
 
+    /// The appends throw `Failure.closed` after `close`: whoever counts what it has written must not
+    /// take what went nowhere for saved.
     func append(floats: [Float]) throws {
-        guard !floats.isEmpty, let handle else { return }
+        guard let handle else { throw Failure.closed }
+        guard !floats.isEmpty else { return }
         var pcm = [Int16](repeating: 0, count: floats.count)
         for i in 0..<floats.count {
             let clamped = max(-1.0, min(1.0, floats[i]))
@@ -2764,7 +3242,8 @@ final class PCM16WAVFile {
 
     /// Appends already-quantized samples verbatim (lossless room PCM from another Mac).
     func append(int16 samples: [Int16]) throws {
-        guard !samples.isEmpty, let handle else { return }
+        guard let handle else { throw Failure.closed }
+        guard !samples.isEmpty else { return }
         let data = samples.withUnsafeBufferPointer { buf -> Data in
             var out = Data(capacity: buf.count * 2)
             for s in buf { withUnsafeBytes(of: s.littleEndian) { out.append(contentsOf: $0) } }
@@ -2775,7 +3254,8 @@ final class PCM16WAVFile {
     }
 
     func appendSilence(frames: Int) throws {
-        guard frames > 0, let handle else { return }
+        guard let handle else { throw Failure.closed }
+        guard frames > 0 else { return }
         let chunk = Data(count: min(frames, 16_000) * Self.bytesPerSample)
         var remaining = frames
         while remaining > 0 {

@@ -526,6 +526,8 @@ struct HomeNotetakerView: View {
     @State private var copiedMeetingFeedback = false
     @State private var pendingDeleteSession: MeetingSessionRecord? = nil
     @State private var pendingRetranscribeId: String? = nil
+    /// The meeting whose earlier audio is being made ready to be continued.
+    @State private var preparingResumeId: String? = nil
     @State private var showHostLeaveOrEndDialog = false
     @State private var isCombiningMeetings = false
     @State private var selectedCombineIds: Set<String> = []
@@ -1784,10 +1786,9 @@ struct HomeNotetakerView: View {
                     store.onTogglePinMeeting?(session.id, !session.isPinned)
                 }
                 Button("Resume Recording") {
-                    audioPlayer.reset()
-                    store.onResumeMeeting?(session.id)
+                    resumeRecording(session.id)
                 }
-                .disabled(store.isRecordingMeeting || store.isFinalizingMeeting)
+                .disabled(store.isRecordingMeeting || store.isFinalizingMeeting || preparingResumeId != nil)
                 if session.status == .completed {
                     Button("Combine with Another Meeting…") {
                         isCombiningMeetings = true
@@ -2394,8 +2395,7 @@ struct HomeNotetakerView: View {
     private func detailActions(_ doc: MeetingTranscriptDocument, resumeTitle: Bool, copyTitle: Bool) -> some View {
         HStack(spacing: 6) {
             Button {
-                audioPlayer.reset()
-                store.onResumeMeeting?(doc.id)
+                resumeRecording(doc.id)
             } label: {
                 HStack(spacing: 4) {
                     Circle()
@@ -2405,7 +2405,7 @@ struct HomeNotetakerView: View {
                 }
             }
             .buttonStyle(MatteButtonStyle())
-            .disabled(store.isRecordingMeeting || store.isFinalizingMeeting)
+            .disabled(store.isRecordingMeeting || store.isFinalizingMeeting || preparingResumeId != nil)
             .accessibilityLabel("Resume")
             .help("Continue recording into this meeting (appends new audio & re-transcribes)")
 
@@ -2544,10 +2544,9 @@ struct HomeNotetakerView: View {
                         store.onTogglePinMeeting?(doc.id, !doc.isPinned)
                     }
                     Button("Resume Recording") {
-                        audioPlayer.reset()
-                        store.onResumeMeeting?(doc.id)
+                        resumeRecording(doc.id)
                     }
-                    .disabled(store.isRecordingMeeting || store.isFinalizingMeeting)
+                    .disabled(store.isRecordingMeeting || store.isFinalizingMeeting || preparingResumeId != nil)
                     if store.homeLibrary.completedCount >= 2 {
                         Button("Combine with Another Meeting…") {
                             let currentId = doc.id
@@ -3551,8 +3550,7 @@ struct HomeNotetakerView: View {
                     .frame(maxWidth: 310)
                 HStack(spacing: 8) {
                     Button {
-                        audioPlayer.reset()
-                        store.onResumeMeeting?(rec.id)
+                        resumeRecording(rec.id)
                     } label: {
                         HStack(spacing: 5) {
                             Circle()
@@ -3562,7 +3560,7 @@ struct HomeNotetakerView: View {
                         }
                     }
                     .buttonStyle(MatteButtonStyle())
-                    .disabled(store.isRecordingMeeting || store.isFinalizingMeeting)
+                    .disabled(store.isRecordingMeeting || store.isFinalizingMeeting || preparingResumeId != nil)
 
                     Button("Recover & Transcribe Now") {
                         store.onRefinalizeMeeting?(rec.id)
@@ -4814,6 +4812,23 @@ struct HomeNotetakerView: View {
         editingTitle = false
         detailPane = .transcript
         store.selectMeeting(id: id)
+    }
+
+    /// Continues a meeting. Its archived audio is unpacked first, which takes seconds for a long one, so
+    /// that is done in the background.
+    private func resumeRecording(_ id: String) {
+        guard preparingResumeId == nil else { return }
+        audioPlayer.reset()
+        preparingResumeId = id
+        let wasLocked = JournalCLI.isMeetingLocked()
+        Task { @MainActor in
+            let folder = MeetingStore.sessionDirectory(id: id)
+            let prepared = await Task.detached(priority: .userInitiated) { MeetingStore.prepareForResume(in: folder) }.value
+            preparingResumeId = nil
+            // Locked while this was going on: nothing begins to record any more.
+            if wasLocked || !JournalCLI.isMeetingLocked() { store.onResumeMeeting?(id) }
+            MeetingStore.discardUnusedPreparation(prepared, in: folder)
+        }
     }
 
     private func closeMeetingDetail() {

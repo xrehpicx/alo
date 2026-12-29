@@ -575,6 +575,7 @@ final class AmbientRecordingController: @unchecked Sendable {
     /// Serial audio + transcript disk I/O (spool, AAC, waveform, retention, transcript writes).
     /// `workQueue` never waits on it, so it may hop back to `workQueue` synchronously.
     private let ioQueue: DispatchQueue
+    private let retention = MeetingRetentionManager.Schedule()
     let storage: Storage
 
     /// Test seam: replaces the out-of-process finalizer (called on a background queue).
@@ -4453,9 +4454,9 @@ final class AmbientRecordingController: @unchecked Sendable {
         io.pendingVoiceIdMerges = persisted.voiceIdMerges
         spoolSliceIO(io, slice: job.slice, dir: plan.dir)
         if vaulted, let failure = resealIO(io, dir: plan.dir, doc: nil) { return .failed(failure) }
-        MeetingRetentionManager.enforcePolicy(
+        retention.request(.init(
             budgetBytes: plan.budgetBytes, maxAudioAgeDays: plan.maxAudioDays,
-            root: storage.meetingsRoot, activeSessionId: plan.sessionId)
+            root: storage.meetingsRoot, activeSessionId: plan.sessionId))
 
         if let transcriptionError {
             guard !io.audioDisabled, let spool = io.spool, spool.totalFrames > 0 else {
@@ -4721,7 +4722,7 @@ final class AmbientRecordingController: @unchecked Sendable {
                 SpeakerAdaptationStore(root: root).learn(
                     from: doc, heard: heard, userNamed: plan.userNamed, enrolled: persisted.enrolled)
             }
-            MeetingRetentionManager.enforcePolicy(budgetBytes: budget, maxAudioAgeDays: maxDays, root: root)
+            retention.request(.init(budgetBytes: budget, maxAudioAgeDays: maxDays, root: root))
             let notes = vaulted ? "" : MeetingStore.loadNotes(in: plan.dir)
             let seal = sealFailure != nil ? " [vault seal failed]" : (vaulted ? " [vault-encrypted]" : "")
             Log.info("ambient: episode \(sid) closed (\(MeetingFormatting.clock(doc.metrics.durationSeconds)))\(seal)")

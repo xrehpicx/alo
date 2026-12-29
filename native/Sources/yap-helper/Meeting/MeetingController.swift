@@ -1626,30 +1626,50 @@ final class MeetingController: @unchecked Sendable {
         enqueueFinalization(sessionDir: dir, config: config, reason: .recovered)
     }
 
-    /// Scans on startup for unfinished sessions, repairs truncated WAV headers, and automatically
-    /// re-queues sessions that were cleanly stopped (`.sessionEnd` present) before a daemon shutdown.
-    @discardableResult
-    func scanRecoverableSessions(autoQueueConfig: Config? = nil) -> [URL] {
+    /// Looks for unfinished sessions on startup, repairs what a crash left open in them, and re-queues
+    /// those that were cleanly stopped (`.sessionEnd` present) before a daemon shutdown. Called on the
+    /// main thread and returns at once: everything that reads a session is done in the background,
+    /// where one damaged folder holds up neither the launch nor the healthy sessions. `completion`
+    /// gets the unfinished sessions, on the main thread.
+    func scanRecoverableSessions(
+        autoQueueConfig: Config? = nil,
+        root: URL = MeetingStore.rootDirectory,
+        completion: (([URL]) -> Void)? = nil
+    ) {
         var excluding = pendingFinalizingSessionIds
         if let active = activeSessionID { excluding.insert(active) }
-        let recoverable = MeetingStore.recoverInterruptedSessions(excludingIds: excluding)
-        if !recoverable.isEmpty {
-            Log.info("meeting: found \(recoverable.count) unfinished session(s)")
-        }
-        if let cfg = autoQueueConfig {
-            for dir in recoverable {
-                let events = MeetingStore.readManifest(in: dir)
-                let hasCleanEnd = events.contains {
-                    if case .sessionEnd = $0 { return true }
-                    return false
-                }
-                if hasCleanEnd {
-                    Log.info("meeting: auto-resuming finalization for cleanly-stopped session \(dir.lastPathComponent)")
-                    enqueueFinalization(sessionDir: dir, config: cfg, reason: .recovered)
-                }
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let recoverable = MeetingStore.recoverInterruptedSessions(root: root, excludingIds: excluding)
+            if !recoverable.isEmpty {
+                Log.info("meeting: found \(recoverable.count) unfinished session(s)")
             }
+            let damaged = recoverable.filter { MeetingStore.hasRunawayChunks(in: $0) }
+            let healthy = recoverable.filter { !damaged.contains($0) }
+            func queueCleanlyStopped(_ dirs: [URL]) {
+                guard let autoQueueConfig else { return }
+                let stopped = dirs.filter { dir in
+                    MeetingStore.readManifestOutline(in: dir).contains { if case .sessionEnd = $0 { true } else { false } }
+                }
+                guard !stopped.isEmpty else { return }
+                DispatchQueue.main.async { self?.resumeFinalization(of: stopped, config: autoQueueConfig) }
+            }
+            queueCleanlyStopped(healthy)
+            for dir in damaged {
+                MeetingStore.healRunawayChunks(in: dir)
+                queueCleanlyStopped([dir])
+            }
+            DispatchQueue.main.async { completion?(recoverable) }
         }
-        return recoverable
+    }
+
+    private func resumeFinalization(of dirs: [URL], config: Config) {
+        // The user may have continued or deleted one while the others were looked at.
+        for dir in dirs where dir.lastPathComponent != activeSessionID && !MeetingStore.isSessionLocked(dir)
+            && FileManager.default.fileExists(atPath: dir.path)
+        {
+            Log.info("meeting: auto-resuming finalization for cleanly-stopped session \(dir.lastPathComponent)")
+            enqueueFinalization(sessionDir: dir, config: config, reason: .recovered)
+        }
     }
 
     // MARK: - Serialized FIFO Child-Process Finalization
