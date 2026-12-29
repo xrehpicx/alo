@@ -36,7 +36,7 @@ struct YapPrivacyLockDetailView: View {
                 }
                 .yapSettingRow("privacy_lock_allow_macs")
                 Toggle(isOn: model.settingBinding(\.lockAllowsComputeServers)) {
-                    choice("Linux Servers", "Transcribe on yap server, which keeps nothing.")
+                    choice("Linux Servers", "Transcribe on alo server, which keeps nothing.")
                 }
                 .yapSettingRow("privacy_lock_allow_servers")
             } header: {

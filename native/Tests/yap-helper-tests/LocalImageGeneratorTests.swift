@@ -140,6 +140,33 @@ final class LocalImageGeneratorTests: XCTestCase {
         XCTAssertEqual(LocalImageModelChoice.flux2Klein4B.defaultSpokenSteps, 4)
     }
 
+    func testSpeakImageCollapseDetectionGuardsNearBlackAndNearWhiteFrames() {
+        let nearBlack = CoverImageQA.Result(
+            passed: false, failures: [.tooDark], meanLightness: 0.005, p95Lightness: 0.01,
+            nearWhiteFraction: 0.0, beigeFraction: 0.0, chromaticFraction: 0.0, uniformBorderSides: 4
+        )
+        let nearWhite = CoverImageQA.Result(
+            passed: false, failures: [.tooPale, .nearWhite], meanLightness: 0.996, p95Lightness: 1.0,
+            nearWhiteFraction: 0.999, beigeFraction: 0.0, chromaticFraction: 0.0, uniformBorderSides: 4
+        )
+        let balanced = CoverImageQA.Result(
+            passed: true, failures: [], meanLightness: 0.42, p95Lightness: 0.84,
+            nearWhiteFraction: 0.04, beigeFraction: 0.0, chromaticFraction: 0.55, uniformBorderSides: 0
+        )
+
+        XCTAssertEqual(SpeakImageController.collapseKind(for: nearBlack), .nearBlack)
+        XCTAssertEqual(SpeakImageController.collapseKind(for: nearWhite), .nearWhite)
+        XCTAssertNil(SpeakImageController.collapseKind(for: balanced))
+
+        XCTAssertTrue(SpeakImageController.prefersRetry(original: nearWhite, retried: balanced))
+        XCTAssertTrue(SpeakImageController.prefersRetry(original: nearBlack, retried: balanced))
+        XCTAssertFalse(SpeakImageController.prefersRetry(original: balanced, retried: nearWhite))
+
+        let retryForWhite = SpeakImageController.retryPrompt(for: "Hello, hello, test image.", collapse: .nearWhite)
+        XCTAssertTrue(retryForWhite.contains("balanced midtones"))
+        XCTAssertTrue(retryForWhite.lowercased().contains("no people"))
+    }
+
     func testDirectoryCompletenessRejectsTruncatedSafetensors() throws {
         let tmp = FileManager.default.temporaryDirectory
             .appendingPathComponent("yap-flux2-test-\(UUID().uuidString)", isDirectory: true)

@@ -207,7 +207,7 @@ struct AddLinuxServerSheet: View {
         } header: {
             Text("From Your Server")
         } footer: {
-            Text("Run “yap server pair” on your Linux machine. It shows both, and a QR code: point the iPhone’s Camera app at that instead and there is nothing to type.")
+            Text("Run “alo server pair” on your Linux machine. It shows both, and a QR code: point the iPhone’s Camera app at that instead and there is nothing to type.")
         }
     }
 
@@ -296,15 +296,15 @@ struct AddLinuxServerSheet: View {
         guard let error = error as? YapPeerSyncError else { return "Pairing failed. Try again." }
         switch error {
         case .unauthorized, .pairingNotActive:
-            return "That code didn’t match or has expired. Run “yap server pair” again for a new one."
+            return "That code didn’t match or has expired. Run “alo server pair” again for a new one."
         case .unreachable, .timedOut:
-            return "Couldn’t reach your server. Check the address, that yap server is running, and that its firewall lets this port in."
+            return "Couldn’t reach your server. Check the address, that alo server is running, and that its firewall lets this port in."
         case .notYap, .badResponse:
             return "alo Server isn’t running at that address."
         case .unauthenticatedRefusal:
             return "What answered isn’t the server that showed this QR code. Nothing was paired."
         case .server(403, _):
-            return "The pairing wasn’t approved on your server. Run “yap server pair” there to try again."
+            return "The pairing wasn’t approved on your server. Run “alo server pair” there to try again."
         case .server(0, let message?) where message.hasPrefix("Not paired"):
             return "Not paired. The number has to be the same on your iPhone and your server."
         default:

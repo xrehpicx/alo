@@ -48,9 +48,9 @@ enum ComputeServerFailure: Error, Equatable {
     var message: String {
         switch self {
         case .invalidAddress: return "That address doesn’t look right."
-        case .unreachable: return "Couldn’t reach the server. Check the address, that yap server is running, and its firewall."
+        case .unreachable: return "Couldn’t reach the server. Check the address, that alo server is running, and its firewall."
         case .notAServer: return "alo Server isn’t running at that address."
-        case .wrongCode: return "That code didn’t match or has expired. Run “yap server pair” again for a new one."
+        case .wrongCode: return "That code didn’t match or has expired. Run “alo server pair” again for a new one."
         case .declined: return "Not paired. Say yes on both, and only if both show the same number."
         case .busy: return "The server is busy."
         case .unavailable: return "The server’s language model isn’t answering."

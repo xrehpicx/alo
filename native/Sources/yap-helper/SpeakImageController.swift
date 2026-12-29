@@ -17,6 +17,44 @@ final class SpeakImageController {
     static let liveTranscriptIntervalSeconds: TimeInterval = 0.65
     /// Luminance floor below which a spoken render is treated as a collapsed near-black frame and retried once.
     static let minimumUsableLuminance = 0.025
+    /// Luminance / near-white ceiling above which a spoken render is treated as a blown-out white frame and retried once.
+    static let maximumUsableLuminance = 0.94
+    static let maximumNearWhiteFraction = 0.90
+
+    enum RenderCollapse: Equatable, Sendable {
+        case nearBlack
+        case nearWhite
+    }
+
+    static func collapseKind(for qa: CoverImageQA.Result) -> RenderCollapse? {
+        if qa.meanLightness < minimumUsableLuminance { return .nearBlack }
+        if qa.meanLightness > maximumUsableLuminance || qa.nearWhiteFraction > maximumNearWhiteFraction {
+            return .nearWhite
+        }
+        return nil
+    }
+
+    static func retryPrompt(for spokenPrompt: String, collapse: RenderCollapse) -> String {
+        switch collapse {
+        case .nearBlack:
+            return Flux2PromptSanitizer.promptForSpokenIdea(
+                "\(spokenPrompt), bright daylight, clear subject illumination, vivid colors"
+            )
+        case .nearWhite:
+            return Flux2PromptSanitizer.promptForSpokenIdea(
+                "\(spokenPrompt), rich contrast, balanced midtones, deep natural colors, detailed textures"
+            )
+        }
+    }
+
+    static func prefersRetry(original: CoverImageQA.Result, retried: CoverImageQA.Result) -> Bool {
+        let originalCollapsed = collapseKind(for: original) != nil
+        let retriedCollapsed = collapseKind(for: retried) != nil
+        if originalCollapsed != retriedCollapsed {
+            return !retriedCollapsed
+        }
+        return abs(retried.meanLightness - 0.5) < abs(original.meanLightness - 0.5)
+    }
 
     private let overlay = SpeakImageOverlay()
     private let recorder = Recorder()
@@ -176,17 +214,17 @@ final class SpeakImageController {
             )
             guard token == sessionToken else { return }
 
-            // Guard against collapsed near-black frames by retrying once with a fresh seed and explicit daylight lift.
+            // Guard against collapsed near-black or blown-out near-white frames by retrying once with a fresh seed.
             if let qa = CoverImageQA.evaluate(pngData: result.pngData),
-               qa.meanLightness < Self.minimumUsableLuminance
+               let collapse = Self.collapseKind(for: qa)
             {
                 Log.info(String(
-                    format: "speak-image: near-black render (meanL=%.4f), retrying with lifted lighting",
-                    qa.meanLightness
+                    format: "speak-image: %@ render (meanL=%.4f nearWhite=%.2f), retrying with balanced lighting",
+                    collapse == .nearBlack ? "near-black" : "near-white",
+                    qa.meanLightness,
+                    qa.nearWhiteFraction
                 ))
-                let retryPrompt = Flux2PromptSanitizer.promptForSpokenIdea(
-                    "\(spokenPrompt), bright daylight, clear subject illumination, vivid colors"
-                )
+                let retryPrompt = Self.retryPrompt(for: spokenPrompt, collapse: collapse)
                 if let retried = try? await generator.generate(
                     prompt: retryPrompt,
                     width: LocalImageGenerator.defaultWidth,
@@ -197,8 +235,9 @@ final class SpeakImageController {
                     backgroundCover: false
                 ) {
                     guard token == sessionToken else { return }
-                    let retriedL = CoverImageQA.evaluate(pngData: retried.pngData)?.meanLightness ?? 0
-                    if retriedL > qa.meanLightness {
+                    if let retriedQA = CoverImageQA.evaluate(pngData: retried.pngData),
+                       Self.prefersRetry(original: qa, retried: retriedQA)
+                    {
                         result = retried
                     }
                 }

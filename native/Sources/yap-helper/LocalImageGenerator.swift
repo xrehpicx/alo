@@ -15,11 +15,11 @@ enum Flux2PromptSanitizer {
         "full-bleed edge-to-edge dark composition, uninhabited, zero text, no people, no humans, no faces, no hands, no silhouettes, no figures, no watermark"
 
     static let spokenNonHumanSuffix =
-        "full-bleed edge-to-edge composition, rich natural lighting, uninhabited, zero text, no people, no humans, no faces, no hands, no silhouettes, no figures, no watermark"
+        "full-bleed edge-to-edge composition, balanced natural lighting, uninhabited, zero text, no people, no humans, no faces, no hands, no silhouettes, no figures, no watermark"
 
     /// Trailing guardrail clauses stripped before re-appending so repeated `sanitize(...)` calls are strictly idempotent.
     private static let priorSuffixClausePattern =
-        #"(?i)\b(?:full-bleed\s+edge-to-edge\s+(?:dark\s+)?composition|rich\s+natural\s+lighting|uninhabited|zero\s+text|no\s+watermark)\b"#
+        #"(?i)\b(?:full-bleed\s+edge-to-edge\s+(?:dark\s+)?composition|(?:rich|balanced)\s+natural\s+lighting|uninhabited|zero\s+text|no\s+watermark)\b"#
 
     private static let replacements: [(pattern: String, replacement: String)] = [
         (#"\b(selfie|headshot|portrait|portraits|mugshot)\b"#, "architectural close-up"),
@@ -190,7 +190,7 @@ enum Flux2PromptSanitizer {
         guard !cleaned.isEmpty else {
             return sanitize("Misty Pacific basalt sea cliffs at twilight blue hour with tiny warm amber lighthouse beam on the horizon, A24 cinematography, edge-to-edge square framing", darkComposition: false)
         }
-        return sanitize("\(cleaned), vivid editorial photography, clear subject lighting", darkComposition: false)
+        return sanitize("\(cleaned), vivid editorial photography, balanced contrast", darkComposition: false)
     }
 
     /// Stable FNV-1a 64-bit seed derived from deterministic string parts.

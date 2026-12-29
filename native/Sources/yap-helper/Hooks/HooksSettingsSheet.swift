@@ -53,7 +53,7 @@ enum HookUIFormat {
     }
 
     static let cliExample =
-        #"yap hook add --id summarize-meeting --event meeting.finalized --cmd "$HOME/bin/summarize-meeting.sh" --min-duration 60"#
+        #"alo hook add --id summarize-meeting --event meeting.finalized --cmd "$HOME/bin/summarize-meeting.sh" --min-duration 60"#
 }
 
 /// Event-type pill.

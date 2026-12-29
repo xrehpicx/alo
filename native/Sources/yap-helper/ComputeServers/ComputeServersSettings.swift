@@ -30,7 +30,7 @@ struct ComputeServersSettingsSection: View {
                         .buttonStyle(MatteButtonStyle(prominent: model.servers.isEmpty))
                 } label: {
                     Text("Add a Linux server")
-                    Text("Run “yap server pair” on it, and type the address and code it shows.")
+                    Text("Run “alo server pair” on it, and type the address and code it shows.")
                 }
             }
         } header: {
