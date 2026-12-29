@@ -385,6 +385,14 @@ struct YapDrawerDirectory {
         }
     }
 
+    /// Gives the file `name` another name when it is longer than `bytes`, in place of any that has it.
+    func setAside(_ name: String, largerThan bytes: Int, as other: String) {
+        var info = stat()
+        guard fstatat(descriptor, name, &info, AT_SYMLINK_NOFOLLOW) == 0, info.st_mode & S_IFMT == S_IFREG,
+              info.st_size > bytes else { return }
+        renameat(descriptor, name, descriptor, other)
+    }
+
     /// Marks a file as changed now. A link in its place is marked, and not what it leads to.
     func touch(_ name: String) {
         utimensat(descriptor, name, nil, AT_SYMLINK_NOFOLLOW)

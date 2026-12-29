@@ -227,8 +227,8 @@ final class YapMeetingAudioRecorder: @unchecked Sendable {
     }
 
     /// Deletes the audio of meetings that are gone, and then the oldest until what is
-    /// left fits (`YapMeetingAudioFiles.evictions`).
-    func prune(meetings: Set<UUID>, budget: Int = YapMeetingAudioFiles.byteBudget) {
+    /// left fits (`YapMeetingAudioFiles.evictions`). `nil` when it cannot be told which are gone.
+    func prune(meetings: Set<UUID>?, budget: Int = YapMeetingAudioFiles.byteBudget) {
         let current = recordingMeeting
         queue.async { [self] in
             let gone = store()?.prune(meetings: meetings, recording: current, budget: budget) ?? 0

@@ -236,7 +236,7 @@ public enum YapMeetingVocabulary {
     public static func load(from store: YapSharedStore, now: Date = Date()) -> [String] {
         let files = YapDrawerSharedFiles(store: store)
         guard !files.isPrivacyLocked, store.isMeetingActive(now: now),
-              let meeting = store.loadMeetings().filter(\.isActive).max(by: { $0.startedAt < $1.startedAt })
+              let meeting = (try? files.meetings())?.filter(\.isActive).max(by: { $0.startedAt < $1.startedAt })
         else { return [] }
         return terms(of: meeting, turns: (try? files.turns()) ?? [])
     }

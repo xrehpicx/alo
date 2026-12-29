@@ -67,9 +67,6 @@ final class YapEditorialLibraryModel: ObservableObject {
             .map { $0.filter { $0.meetingId != nil } }
             .removeDuplicates()
 
-        // Words of a meeting that is gone, if Yap was ended between the two.
-        let listed = app.meetings
-        Task.detached(priority: .utility) { Self.keptMeetings.sweep(keeping: listed) }
         // Read again when a meeting comes or goes, and gone under the lock.
         let kept = app.$meetings.map { $0.filter { $0.sharedBy != nil } }.removeDuplicates { $0.map(\.id) == $1.map(\.id) }
             .combineLatest(privacyLock)

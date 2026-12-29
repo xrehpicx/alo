@@ -219,7 +219,8 @@ private struct MeetingsLibraryView: View {
                         .padding(.top, 22)
 
                     if count == 0 {
-                        emptyLibrary
+                        // Not while they are still being read.
+                        if model.areMeetingsLoaded { emptyLibrary }
                     } else if shown.isEmpty, shownTogether.isEmpty {
                         noMatches
                     } else {
@@ -247,7 +248,7 @@ private struct MeetingsLibraryView: View {
             await Task { await model.sync.refreshVibes() }.value
         }
         .coordinateSpace(.named(Self.space))
-        .task { await model.nameRecentMeetings() }
+        .task(id: model.areMeetingsLoaded) { await model.nameRecentMeetings() }
         .yapEditorialCanvas()
         .yapDeckHeadBar(deck, isDeckUnderBar: isDeckUnderBar)
         .toolbar {

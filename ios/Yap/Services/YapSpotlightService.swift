@@ -30,7 +30,8 @@ final class YapSpotlightService {
         lock.attach(app.store)
         lock.set(app.settings.privacyLockEnabled)
         indexer = YapSpotlightIndexer(index: YapSystemSpotlightIndex()) { [lock] in lock.isLocked }
-        changes = Publishers.Merge3(
+        changes = Publishers.Merge4(
+            app.$areMeetingsLoaded.map { _ in () },
             app.library.$entries.map { _ in () },
             app.$bookmarks.map { _ in () },
             YapVisualCaptureService.shared.$moments.map { _ in () }
@@ -64,6 +65,8 @@ final class YapSpotlightService {
     private func refresh() {
         guard let app, let indexer else { return }
         guard !lock.isLocked else { return purge() }
+        // Until they are read, every meeting would seem to be gone. The library says when they are.
+        guard app.areMeetingsLoaded else { return }
         let content = YapSpotlightContent(
             entries: app.library.entries, bookmarks: app.bookmarks, visualMoments: YapVisualCaptureService.shared.moments
         )

@@ -285,8 +285,10 @@ public struct YapMeetingAudioStore: Sendable {
 
     /// Deletes what `YapMeetingAudioFiles.evictions` says goes, and what is left without
     /// protection and cannot be given it. Returns how many meetings lost their audio.
+    ///
+    /// - Parameter meetings: `nil` when it cannot be told which there are. Then none is taken for deleted.
     @discardableResult
-    public func prune(meetings: Set<UUID>, recording: UUID?, budget: Int = YapMeetingAudioFiles.byteBudget) -> Int {
+    public func prune(meetings: Set<UUID>?, recording: UUID?, budget: Int = YapMeetingAudioFiles.byteBudget) -> Int {
         let keys: Set<URLResourceKey> = [.fileSizeKey, .contentModificationDateKey]
         let files = (try? FileManager.default.contentsOfDirectory(
             at: directory, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles]
@@ -301,7 +303,7 @@ public struct YapMeetingAudioStore: Sendable {
             stored[meeting] = item
         }
         let gone = YapMeetingAudioFiles.evictions(
-            stored: Array(stored.values), meetings: meetings, recording: recording, budget: budget
+            stored: Array(stored.values), meetings: meetings ?? Set(stored.keys), recording: recording, budget: budget
         )
         gone.forEach(remove)
         // The one being recorded was protected when its file was made, and is being written.
