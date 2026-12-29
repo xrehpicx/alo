@@ -101,6 +101,7 @@ public extension YapSharedStore {
             return style
         }
         if let data = blankCanvasDefaults?.data(forKey: Self.blankCanvasStyleKey),
+           Self.fits(data, inFile: "\(Self.blankCanvasStyleKey).json"),
            let style = try? decoder.decode(YapBlankCanvasStyle.self, from: data) {
             return style
         }

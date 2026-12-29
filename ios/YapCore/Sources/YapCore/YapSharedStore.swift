@@ -159,6 +159,8 @@ public final class YapSharedStore: @unchecked Sendable {
     /// Privacy Lock went on and that could not be saved. It counts with the next save, even
     /// when the lock is off again by then.
     private var hasUncountedPrivacyLock = false
+    /// The file of the meetings was read and made no sense.
+    private var hasDamagedMeetings = false
     /// What the saved settings last said of Privacy Lock, and the very bytes that said it.
     private var lastPrivacyLockReading: (copies: Set<Data?>, state: SavedPrivacyLockState)?
     /// The photo records as last read, and the state of their file then.
@@ -226,7 +228,8 @@ public final class YapSharedStore: @unchecked Sendable {
     }
 
     public func saveHistory(_ items: [YapDictationItem]) {
-        save(Array(items.prefix(200)), for: .history)
+        let kept = Array(items.prefix(200))
+        saveWhatFits(kept, mostWanted: Array(kept.indices), for: .history)
         notifier?.post(.storeUpdated)
     }
 
@@ -255,7 +258,8 @@ public final class YapSharedStore: @unchecked Sendable {
 
     public func saveTurns(_ turns: [YapTranscriptTurn]) {
         let sorted = turns.sorted { $0.timestamp < $1.timestamp }
-        save(Array(sorted.suffix(500)), for: .turns)
+        let kept = Array(sorted.suffix(500))
+        saveWhatFits(kept, mostWanted: kept.indices.reversed(), for: .turns)
         notifier?.post(.storeUpdated)
     }
 
@@ -334,13 +338,70 @@ public final class YapSharedStore: @unchecked Sendable {
 
     // MARK: - Meetings
 
-    public func loadMeetings() -> [YapMeetingSession] {
-        load([YapMeetingSession].self, for: .meetings) ?? []
+    /// The most meetings kept. Their words are in the turns, which reach back far less.
+    public static let meetingLimit = 500
+
+    public func loadMeetings() -> [YapMeetingSession] { readMeetings().meetings }
+
+    /// The meetings, and whether they are all there are. They are not when the file is there and could
+    /// not be read, or is too large to be: then a meeting that is missing from them was not deleted, and
+    /// nothing that belongs to it may be cleared away.
+    ///
+    /// The store is not locked meanwhile: this is long work for another thread, and whoever saves puts a
+    /// new file in the place of the old one in one step.
+    public func readMeetings() -> (meetings: [YapMeetingSession], isComplete: Bool) {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        var isComplete = !hasFile(named: Self.meetingsAsideFilename)
+        do {
+            if let data = try readFile(named: fileURL(for: .meetings).lastPathComponent) {
+                if let meetings = try? decoder.decode([YapMeetingSession].self, from: data) {
+                    return (Self.retained(meetings), isComplete)
+                }
+                lock.withLock { hasDamagedMeetings = true }
+                isComplete = false
+            }
+        } catch {
+            isComplete = false
+        }
+        let copy = mirroredData(for: .meetings).flatMap { try? decoder.decode([YapMeetingSession].self, from: $0) }
+        return (Self.retained(copy ?? []), isComplete)
     }
 
+    /// Where a file of meetings goes that could not be made out, or was too large to be read.
+    static let meetingsAsideFilename = "\(Key.meetings.rawValue).aside.json"
+
+    /// Keeps the newest `meetingLimit`, in the order they are given, and of those what fits in the file.
+    /// One that is being recorded is never the one to go.
     public func saveMeetings(_ meetings: [YapMeetingSession]) {
-        save(meetings, for: .meetings)
+        let kept = Self.retained(meetings)
+        lock.withLock {
+            // What could not be read is moved out of the way, and not written over. Looked at again: a sound
+            // file may have taken the place of the damaged one since.
+            var isDamaged = false
+            if hasDamagedMeetings, let data = try? readFile(named: fileURL(for: .meetings).lastPathComponent) {
+                isDamaged = (try? decoder.decode([YapMeetingSession].self, from: data)) == nil
+            }
+            hasDamagedMeetings = false
+            setAside(.meetings, largerThan: isDamaged ? -1 : Self.maximumBytes(of: .meetings), as: Self.meetingsAsideFilename)
+            saveWhatFitsUnlocked(kept, mostWanted: Self.mostWanted(kept), for: .meetings)
+        }
         notifier?.post(.storeUpdated)
+    }
+
+    private static func retained(_ meetings: [YapMeetingSession]) -> [YapMeetingSession] {
+        guard meetings.count > meetingLimit else { return meetings }
+        let kept = Set(mostWanted(meetings).prefix(meetingLimit))
+        return meetings.indices.filter(kept.contains).map { meetings[$0] }
+    }
+
+    /// Where the meetings are in the list: the ones being recorded, and then the newest first.
+    private static func mostWanted(_ meetings: [YapMeetingSession]) -> [Int] {
+        meetings.indices.sorted {
+            let (a, b) = (meetings[$0], meetings[$1])
+            if a.isActive != b.isActive { return a.isActive }
+            return a.startedAt == b.startedAt ? $0 < $1 : a.startedAt > b.startedAt
+        }
     }
 
     // MARK: - Settings
@@ -362,7 +423,7 @@ public final class YapSharedStore: @unchecked Sendable {
         // Each copy is read once, so that settings another process saves in between are not
         // taken for ones that cannot be read.
         let file = settingsFile()
-        let mirrored = defaults.object(forKey: Key.settings.rawValue)
+        let mirrored = mirroredSettings()
         var source = YapStoredSettings.Source.unreadable
         var damaged: [Data] = []
         switch file {
@@ -489,17 +550,23 @@ public final class YapSharedStore: @unchecked Sendable {
         case .missing: break
         case .unreadable: copies.insert(nil)
         }
-        if let mirrored = defaults.object(forKey: Key.settings.rawValue) {
-            copies.insert(mirrored as? Data)
-        }
+        if let mirrored = mirroredSettings() { copies.insert(mirrored as? Data) }
         return copies
+    }
+
+    /// The copy of the settings in the defaults. One that is too large is there, and is no `Data`: like
+    /// any other that cannot be read, it stands for a lock that is on.
+    private func mirroredSettings() -> Any? {
+        guard let mirrored = defaults.object(forKey: Key.settings.rawValue) else { return nil }
+        if let data = mirrored as? Data, data.count > Self.maximumBytes(of: .settings) { return NSNull() }
+        return mirrored
     }
 
     private enum SettingsFile {
         /// There is none: nothing was saved yet.
         case missing
         /// There is one, or there is no telling, and it cannot be read. A link counts as one,
-        /// wherever it leads.
+        /// wherever it leads, and so does one that is too large.
         case unreadable
         case data(Data)
     }
@@ -583,6 +650,13 @@ public final class YapSharedStore: @unchecked Sendable {
             hasUncountedPrivacyLock = !isSaved && (hasUncountedPrivacyLock || settings.privacyLockEnabled)
             if !isSaved, settings.privacyLockEnabled {
                 keepPrivacyLockOnUnlocked(generation: next.privacyLockGeneration)
+                // Settings that are too large to be saved leave the file as it was, and that may say
+                // that the lock is off.
+                if case .data(let data) = settingsFile(), var kept = decodeSettings(data) {
+                    kept.privacyLockEnabled = true
+                    kept.privacyLockGeneration = next.privacyLockGeneration
+                    saveUnlocked(kept, for: .settings, mirrorToDefaults: false)
+                }
             }
             return isSaved
         }
@@ -614,7 +688,7 @@ public final class YapSharedStore: @unchecked Sendable {
 
     /// Puts Privacy Lock on in the copy in the defaults, and changes nothing else there.
     private func keepPrivacyLockOnUnlocked(generation: UInt64) {
-        var kept = defaults.data(forKey: Key.settings.rawValue).flatMap(decodeSettings) ?? YapSettings()
+        var kept = (mirroredSettings() as? Data).flatMap(decodeSettings) ?? YapSettings()
         kept.privacyLockEnabled = true
         kept.privacyLockGeneration = generation
         if let data = try? encoder.encode(kept) { defaults.set(data, forKey: Key.settings.rawValue) }
@@ -1398,7 +1472,7 @@ public final class YapSharedStore: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         do {
-            _ = try readFile(named: fileURL(for: .visualMoments).lastPathComponent)
+            _ = try readFileOrDamage(named: fileURL(for: .visualMoments).lastPathComponent)
             return true
         } catch {
             return false
@@ -1514,6 +1588,47 @@ public final class YapSharedStore: @unchecked Sendable {
         containerURL.appendingPathComponent("\(key.rawValue).json")
     }
 
+    /// The most bytes there may be in one of the files directly in Yap's folder. A larger one is not
+    /// read by anybody, and none is written: Yap Keyboard has some 50 MB for everything it does, and
+    /// reads its settings before it draws a key.
+    ///
+    /// Each is several times what the limits on its contents allow for. Nothing limits how many words and
+    /// snippets there are in the settings, and settings that are refused put Privacy Lock on.
+    static func maximumBytes(ofFile name: String) -> Int {
+        let key = name.hasSuffix(".json") ? String(name.dropLast(5)) : name
+        switch key {
+        case YapWidgetInteractionState.storageKey, keyboardPreferencesKey, blankCanvasStyleKey, settingsTuningKey,
+             String(YapKeyboardProfileOverrideStore.fileName.dropLast(5)):
+            return smallFileBytes
+        default:
+            // The other files that are read by name are lists, and grow.
+            return Key(rawValue: key).map(maximumBytes(of:)) ?? listFileBytes
+        }
+    }
+
+    private static let smallFileBytes = 2 * 1_024 * 1_024
+    private static let listFileBytes = 8 * 1_024 * 1_024
+    private static let largeListFileBytes = 16 * 1_024 * 1_024
+    /// The defaults of the App Group are in the memory of every process that asks for one of them, and iOS
+    /// takes no more than this for one.
+    private static let mirrorBytes = 4 * 1_024 * 1_024
+
+    private static func maximumBytes(of key: Key) -> Int {
+        switch key {
+        case .settings, .keyboardSession, .pendingCommand, .bridgeStatus, .keyboardRequest, .keyboardSetup,
+             .keyboardPresence, .keyboardProgress, .keyboardDelivery, .keyboardDeliveryAck, .dictationActivity,
+             .meetingActivity, .ambientActivity, .ghostMode, .computePreference, .onboarding, .renameNotice,
+             .syncState, .playbackPlaces:
+            return smallFileBytes
+        case .history, .turns, .bookmarks, .timelineGaps, .learnedCorrections, .formerPrivateCovers,
+             .privateCoverDays, .photoCoverVersions, .meetingAnnotations, .pendingMediaRemovals, .meetingUploadCursors:
+            return listFileBytes
+        // Notes of any length, what was read in 240 photos and the blocks over them, and a month of a Mac's.
+        case .meetings, .visualMoments, .vibes:
+            return largeListFileBytes
+        }
+    }
+
     private static func openedFolder(at url: URL) -> Int32 {
         open(url.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
     }
@@ -1541,20 +1656,29 @@ public final class YapSharedStore: @unchecked Sendable {
     /// error, a link too, wherever it leads.
     ///
     /// Opened first, and looked at and read by what was opened: nothing can be put in its place
-    /// in between.
+    /// in between. Throws `oversized`, with nothing read, when it is larger than such a file may be.
     func readFile(named name: String) throws -> Data? {
         guard let folder = try openFolder(creating: false) else { return nil }
         defer { close(folder) }
-        // As the drawers read theirs, but of any size. One less than the largest number, as
-        // the reader adds one to it.
         return try YapDrawerDirectory(descriptor: folder, protector: .sameAsFolder)
-            .data(of: name, maximumBytes: .max - 1)
+            .data(of: name, maximumBytes: Self.maximumBytes(ofFile: name))
     }
+
+    /// `readFile`, for whoever begins a damaged file anew: one that is too large is damaged as well, and
+    /// comes back as no bytes at all, which are no JSON. It would be in the way for good otherwise.
+    func readFileOrDamage(named name: String) throws -> Data? {
+        do { return try readFile(named: name) } catch YapDrawerStorageError.oversized { return Data() }
+    }
+
+    /// Whether a copy that is kept elsewhere is no larger than the file `name` may be.
+    static func fits(_ data: Data, inFile name: String) -> Bool { data.count <= maximumBytes(ofFile: name) }
 
     /// Replaces a file in Yap's folder in one step, and makes the folder where there is none.
     /// A link in place of the file is replaced, and one in place of the folder is an error:
-    /// nothing is written to where either leads.
+    /// nothing is written to where either leads. Throws `oversized`, with what was there still there,
+    /// for more than would be read back.
     func writeFile(_ data: Data, named name: String) throws {
+        guard data.count <= Self.maximumBytes(ofFile: name) else { throw YapDrawerStorageError.oversized }
         guard let folder = try openFolder(creating: true) else { throw YapDrawerStorageError.notSaved }
         defer { close(folder) }
         try YapDrawerDirectory(descriptor: folder, protector: .sameAsFolder)
@@ -1567,7 +1691,7 @@ public final class YapSharedStore: @unchecked Sendable {
     func updateFile(named name: String, _ change: (Data?) throws -> Data?) throws {
         lock.lock()
         defer { lock.unlock() }
-        guard let data = try change(readFile(named: name)) else { return }
+        guard let data = try change(readFileOrDamage(named: name)) else { return }
         try writeFile(data, named: name)
     }
 
@@ -1634,6 +1758,51 @@ public final class YapSharedStore: @unchecked Sendable {
     @discardableResult
     private func saveUnlocked<T: Encodable>(_ value: T, for key: Key, mirrorToDefaults: Bool) -> Bool {
         guard let data = try? encoder.encode(value) else { return false }
+        return saveUnlocked(data, for: key, mirrorToDefaults: mirrorToDefaults)
+    }
+
+    /// Saves a list, and when that is too large as much of it as fits: a list that is not saved at all
+    /// would lose whatever is added to it from then on. `mostWanted` is where its items are, the ones to
+    /// keep first. The order of the list stays.
+    private func saveWhatFits<T: Encodable>(_ items: [T], mostWanted: [Int], for key: Key) {
+        lock.withLock { saveWhatFitsUnlocked(items, mostWanted: mostWanted, for: key) }
+    }
+
+    private func saveWhatFitsUnlocked<T: Encodable>(_ items: [T], mostWanted: [Int], for key: Key) {
+        guard let all = try? encoder.encode(items) else { return }
+        var left = Self.maximumBytes(of: key)
+        guard all.count > left else {
+            saveUnlocked(all, for: key, mirrorToDefaults: true)
+            return
+        }
+        var kept: Set<Int> = []
+        for index in mostWanted {
+            // In a list of its own an item takes as much as in the long one, and the brackets.
+            guard let bytes = try? encoder.encode([items[index]]).count, bytes <= left else { continue }
+            left -= bytes
+            kept.insert(index)
+        }
+        saveUnlocked(items.indices.filter(kept.contains).map { items[$0] }, for: key, mirrorToDefaults: true)
+    }
+
+    /// Moves a file that is larger than this out of the way, over one that was before.
+    private func setAside(_ key: Key, largerThan bytes: Int, as name: String) {
+        guard let folder = try? openFolder(creating: false) else { return }
+        defer { close(folder) }
+        YapDrawerDirectory(descriptor: folder, protector: .sameAsFolder)
+            .setAside(fileURL(for: key).lastPathComponent, largerThan: bytes, as: name)
+    }
+
+    private func hasFile(named name: String) -> Bool {
+        guard let folder = try? openFolder(creating: false) else { return false }
+        defer { close(folder) }
+        return YapDrawerDirectory(descriptor: folder, protector: .sameAsFolder).hasFile(name)
+    }
+
+    @discardableResult
+    private func saveUnlocked(_ data: Data, for key: Key, mirrorToDefaults: Bool) -> Bool {
+        // Neither copy could be read back.
+        guard data.count <= Self.maximumBytes(of: key) else { return false }
         var isWritten = true
         var isMirrored = mirrorToDefaults
         do {
@@ -1642,7 +1811,12 @@ public final class YapSharedStore: @unchecked Sendable {
             isWritten = false
             // Yap's folder is not one it can trust. Settings are not left in the defaults then:
             // `saveSettings` leaves there that Privacy Lock is on, and no more.
-            if error as? YapDrawerStorageError == .unreadable, value is YapSettings { isMirrored = false }
+            if error as? YapDrawerStorageError == .unreadable, key == .settings { isMirrored = false }
+        }
+        if isMirrored, data.count >= Self.mirrorBytes {
+            isMirrored = false
+            // An older list would come back in the place of a file that is lost.
+            if isWritten { defaults.removeObject(forKey: key.rawValue) }
         }
         if isMirrored {
             defaults.set(data, forKey: key.rawValue)
@@ -1661,11 +1835,16 @@ public final class YapSharedStore: @unchecked Sendable {
            let decoded = try? decoder.decode(type, from: data) {
             return decoded
         }
-        if let data = defaults.data(forKey: key.rawValue),
+        if let data = mirroredData(for: key),
            let decoded = try? decoder.decode(type, from: data) {
             return decoded
         }
         return nil
+    }
+
+    /// The copy in the defaults, when it is no larger than the file may be.
+    private func mirroredData(for key: Key) -> Data? {
+        defaults.data(forKey: key.rawValue).flatMap { $0.count <= Self.maximumBytes(of: key) ? $0 : nil }
     }
 
     private func removeUnlocked(for key: Key) {

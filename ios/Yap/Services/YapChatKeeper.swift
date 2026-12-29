@@ -136,6 +136,7 @@ extension YapAppModel {
     /// A meeting somebody shared, put among one's own. Once: saved again, it is the same one with its sound.
     func keep(shared meeting: YapMeetingSession) {
         guard !settings.privacyLockEnabled, !yapperLock.isLocked else { return }
+        finishLoadingMeetings()
         var all = store.loadMeetings()
         let known = all.first { $0.id == meeting.id }
         // Nobody else's meeting takes the place of one of this person's own.

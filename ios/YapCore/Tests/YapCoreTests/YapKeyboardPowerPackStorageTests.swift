@@ -642,8 +642,8 @@ final class YapKeyboardPowerPackStorageTests: XCTestCase {
         XCTAssertEqual(stickers.stickers(), [])
     }
 
-    /// `YapSharedStore` has Privacy Lock on when it cannot read its settings. The drawers are
-    /// locked by a file they will not read, too: one that is far larger than Yap writes.
+    /// `YapSharedStore` has Privacy Lock on when it cannot read its settings, and one that is far larger
+    /// than Yap writes it does not read. The drawers are locked with it.
     func testEveryDrawerIsLockedWhileTheSettingsCannotBeRead() throws {
         let store = shared
         store.saveSettings(YapSettings(privacyLockEnabled: false))
@@ -664,9 +664,9 @@ final class YapKeyboardPowerPackStorageTests: XCTestCase {
         let settings = folder.appendingPathComponent(YapDrawerSharedFiles.settingsName)
         let valid = try Data(contentsOf: settings)
         let tooLarge = valid + Data(repeating: 0x20, count: YapDrawerSharedFiles.maximumBytes)
-        for (contents, isDamaged) in [(Data("{".utf8), true), (Data(), true), (tooLarge, false)] {
+        for contents in [Data("{".utf8), Data(), tooLarge] {
             try contents.write(to: settings)
-            XCTAssertEqual(store.loadPrivacyLockEnabled(), isDamaged)
+            XCTAssertTrue(store.loadPrivacyLockEnabled())
             XCTAssertEqual(shown(), [0, 0, 0, 0])
         }
         try valid.write(to: settings)

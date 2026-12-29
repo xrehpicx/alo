@@ -15,6 +15,7 @@ struct YapDrawerSharedFiles {
     static let historyName = "yap.shared.history.v1.json"
     static let syncStateName = "yap.shared.syncState.v1.json"
     static let turnsName = "yap.shared.turns.v1.json"
+    static let meetingsName = "yap.shared.meetings.v1.json"
     static let bookmarksName = "yap.shared.bookmarks.v1.json"
     static let vibesName = "yap.shared.vibes.v1.json"
 
@@ -57,6 +58,10 @@ struct YapDrawerSharedFiles {
     /// Everything heard in Ambient Listening and in meetings, as it is kept.
     func turns() throws -> [YapTranscriptTurn] {
         try value([YapTranscriptTurn].self, in: Self.turnsName) ?? []
+    }
+
+    func meetings() throws -> [YapMeetingSession] {
+        try value([YapMeetingSession].self, in: Self.meetingsName) ?? []
     }
 
     func bookmarks() throws -> [YapMomentBookmark] {

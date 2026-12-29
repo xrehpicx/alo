@@ -127,6 +127,9 @@ struct MeetingDetailView: View {
                     description: Text("This moment is kept private.")
                 )
                 .yapEditorialCanvas()
+            } else if !model.areMeetingsLoaded {
+                // Opened by a link as Yap starts: a moment later it is known whether it is here.
+                Color.clear.yapEditorialCanvas()
             } else {
                 ContentUnavailableView(
                     "No Longer Here",

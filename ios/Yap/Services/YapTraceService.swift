@@ -73,7 +73,7 @@ final class YapTraceService: ObservableObject {
             // Turns come one at a time while somebody speaks. What they add up to can wait.
             .debounce(for: .seconds(2), scheduler: DispatchQueue.main)
             .sink { [weak self] made, isOn in
-                guard let self, isOn, !self.store.isPrivacyLocked, UIApplication.shared.applicationState == .active
+                guard let self, isOn, self.app?.areMeetingsLoaded == true, !self.store.isPrivacyLocked, UIApplication.shared.applicationState == .active
                 else { return }
                 self.store.reconcile(
                     YapTraceDeviceEvents.made(history: made.0, visuals: made.1, turns: made.2, meetings: made.3),

@@ -89,6 +89,8 @@ final class YapGlobalSearchModel: ObservableObject {
         followTheApp()
         Task { [weak self] in
             try? await Task.sleep(for: Self.launchDelay)
+            guard let loaded = self?.app?.$areMeetingsLoaded.values else { return }
+            for await isLoaded in loaded where isLoaded { break }
             self?.startFeeding()
         }
     }
@@ -96,6 +98,8 @@ final class YapGlobalSearchModel: ObservableObject {
     /// A search is about to be typed.
     func prepare() {
         guard !gate.isLocked, let app else { return }
+        // Handed over before they are read, they would all be taken out of the index.
+        app.finishLoadingMeetings()
         startFeeding()
         // Neither is read before somebody wants it.
         app.people.reload()

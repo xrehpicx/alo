@@ -374,7 +374,7 @@ public extension YapSharedStore {
     func rememberMediaUpload(of moment: YapVisualMoment, to macID: UUID) throws {
         // A list that cannot be made out is begun anew with every photo on every Mac there is.
         var anew: YapMediaUploadLedger?
-        if let data = try readFile(named: Self.mediaUploadsFilename),
+        if let data = try readFileOrDamage(named: Self.mediaUploadsFilename),
            (try? JSONDecoder().decode(YapMediaUploadLedger.self, from: data)) == nil {
             var all = YapMediaUploadLedger()
             for mac in loadSyncState().macs {

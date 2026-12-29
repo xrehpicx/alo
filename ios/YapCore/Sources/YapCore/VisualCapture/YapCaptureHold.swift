@@ -314,7 +314,7 @@ public extension YapSharedStore {
         var file: Data?
         var isLost = false
         do {
-            file = try readFile(named: Self.captureHoldFilename)
+            file = try readFileOrDamage(named: Self.captureHoldFilename)
         } catch {
             guard isUnlocked else { throw error }
             isLost = true

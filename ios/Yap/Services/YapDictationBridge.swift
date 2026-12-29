@@ -185,7 +185,12 @@ final class YapAppModel: ObservableObject {
     @Published var asksToPairPebble = false
     @Published var history: [YapDictationItem] = []
     @Published var turns: [YapTranscriptTurn] = []
+    /// Empty until they are read, a moment after launch. Whoever changes them, or takes one that is not
+    /// among them for deleted, calls `finishLoadingMeetings()` first.
     @Published var meetings: [YapMeetingSession] = []
+    @Published private(set) var areMeetingsLoaded = false
+    /// `meetings` are all there are (`YapSharedStore.readMeetings`).
+    private var hasAllMeetings = false
     @Published var settings: YapSettings = YapSettings()
 
     // Live Dictation State
@@ -667,7 +672,6 @@ final class YapAppModel: ObservableObject {
         self.storedSettings = YapSettingsBaseline(loadedSettings)
         self.history = store.loadHistory()
         self.turns = loadedTurns
-        self.meetings = store.loadMeetings()
         self.bookmarks = store.loadBookmarks()
         self.timelineGaps = store.loadTimelineGaps()
         self.meetingAnnotations = store.loadMeetingAnnotations()
@@ -849,9 +853,6 @@ final class YapAppModel: ObservableObject {
         YapVisualCaptureService.shared.attach(to: self)
         YapDeckMeter.shared.attach(to: self)
         YapMurmurService.shared.attach(to: self)
-        // Audio kept for a meeting that is no longer here goes, and the oldest when
-        // there is too much of it.
-        YapMeetingAudioRecorder.shared.prune(meetings: Set(meetings.map(\.id)))
         YapShareInboxCoordinator.shared.attach(to: self)
         search.onLockChanged = { [weak self] locked in
             guard let self else { return }
@@ -870,6 +871,7 @@ final class YapAppModel: ObservableObject {
         YapSpotlightService.shared.attach(to: self)
         setupWidgetReloads()
         setupResourceMonitor()
+        startLoadingMeetings()
 
         let info = Bundle.main.infoDictionary
         yapLog(.app, "launch", [
@@ -894,6 +896,46 @@ final class YapAppModel: ObservableObject {
         for (token, name) in observerTokens {
             YapDarwinNotifier.shared.removeObserver(token, for: name)
         }
+    }
+
+    // MARK: - Reading the Meetings
+
+    /// The list can be long, and nothing on the first screen waits for it: it is read off the main thread.
+    private func startLoadingMeetings() {
+        let store = store
+        let reading = Task.detached(priority: .utility) { store.readMeetings() }
+        Task { [weak self] in
+            let read = await reading.value
+            // Somebody could not wait, and may have changed them since: what was read here is old.
+            guard let self, !self.areMeetingsLoaded else { return }
+            self.adoptMeetings(read)
+        }
+    }
+
+    /// Reads the meetings now, if that is not done yet. Saving `meetings` before would leave the file with
+    /// nothing but what was just added.
+    func finishLoadingMeetings() {
+        guard !areMeetingsLoaded else { return }
+        adoptMeetings(store.readMeetings())
+    }
+
+    private func adoptMeetings(_ read: (meetings: [YapMeetingSession], isComplete: Bool)) {
+        let isFirst = !areMeetingsLoaded
+        hasAllMeetings = read.isComplete
+        // First: whoever follows `meetings` asks for it.
+        if isFirst { areMeetingsLoaded = true }
+        meetings = read.meetings
+        guard isFirst else { return }
+        pruneMeetingAudio()
+        // Words of a meeting that is gone, if Yap was ended between the two.
+        guard read.isComplete else { return }
+        let listed = read.meetings
+        Task.detached(priority: .utility) { YapEditorialLibraryModel.keptMeetings.sweep(keeping: listed) }
+    }
+
+    /// Audio kept for a meeting that is no longer here goes, and the oldest when there is too much of it.
+    private func pruneMeetingAudio() {
+        YapMeetingAudioRecorder.shared.prune(meetings: hasAllMeetings ? Set(meetings.map(\.id)) : nil)
     }
 
     // MARK: - Resource Usage
@@ -1685,6 +1727,7 @@ final class YapAppModel: ObservableObject {
     private func openMoment(_ id: UUID?) {
         isShowingCatchUpSheet = false
         linkedMoment = nil
+        finishLoadingMeetings()
         let place = isPrivacyLockOnOrUnknown ? nil : id.flatMap {
             YapSpotlightMomentPlace(of: $0, bookmarks: bookmarks, meetings: Set(meetings.map(\.id)), timeline: library.ambient)
         }
@@ -3523,6 +3566,7 @@ final class YapAppModel: ObservableObject {
         // Nobody can let them in any more once this records. They can still join afterwards.
         if spaces.table.session.phase == .unheard { spaces.table.session.leave() }
         yapLog(.app, "meeting.toggle", ["on": true])
+        finishLoadingMeetings()
         let now = Date()
         let meeting = YapMeetingSession(
             // Until it is over and named after what was said (`nameMeeting`).
@@ -3627,7 +3671,7 @@ final class YapAppModel: ObservableObject {
         speechService.setCaptureMeeting(nil)
         // And its audio ends here with it.
         YapMeetingAudioRecorder.shared.end(meeting: meeting.id)
-        YapMeetingAudioRecorder.shared.prune(meetings: Set(meetings.map(\.id)))
+        pruneMeetingAudio()
         // Not in the recording, and before the microphone and its audio session go.
         if meetingStartWasHeard {
             meetingStartWasHeard = false
@@ -4119,7 +4163,7 @@ final class YapAppModel: ObservableObject {
             return
         }
         meetingAnnotations = store.renameMeeting(id: id, to: title)
-        meetings = store.loadMeetings()
+        adoptMeetings(store.readMeetings())
         if let uuid = YapMeetingLibrary.sessionID(fromLocalID: id),
            !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             stopNamingMeeting(uuid)
@@ -4283,7 +4327,7 @@ final class YapAppModel: ObservableObject {
         }
         meetingAnnotations = store.setMeetingNotes(id: id, notes)
         if YapMeetingLibrary.sessionID(fromLocalID: id) != nil { sync.requestAutoSync() }
-        meetings = store.loadMeetings()
+        adoptMeetings(store.readMeetings())
     }
 
     /// Saves the notes of a meeting recorded here, by the meeting's own id: the live
@@ -4294,6 +4338,7 @@ final class YapAppModel: ObservableObject {
     /// stopped the meeting from outside, are written to the meeting in the list
     /// (`YapMeetingNotesSave`). `setMeetingNotes(id:_:)` is for a meeting's own page.
     func saveMeetingNotes(_ notes: String, forSessionID id: UUID) {
+        finishLoadingMeetings()
         var active = activeMeeting
         var all = meetings
         let isListChanged = YapMeetingNotesSave.apply(notes, toSessionID: id, active: &active, meetings: &all)
@@ -4334,6 +4379,7 @@ final class YapAppModel: ObservableObject {
     func deleteMeeting(id: String) {
         guard let uuid = YapMeetingLibrary.sessionID(fromLocalID: id), activeMeeting?.id != uuid else { return }
         search.forget(YapSearchForgotten(sessions: [id]))
+        finishLoadingMeetings()
         meetings.removeAll { $0.id == uuid }
         store.saveMeetings(meetings)
         // What its voices sounded like, if it was only just stopped: with this gone,
@@ -4747,6 +4793,7 @@ final class YapAppModel: ObservableObject {
         let sample = YapSampleLibrary.make(now: Date())
         store.saveTurns(sample.turns)
         turns = store.loadTurns()
+        finishLoadingMeetings()
         // The meetings recorded for real stay; the sample's go in front of them.
         let kept = meetings.filter { meeting in !sample.sessions.contains { $0.title == meeting.title } }
         meetings = (sample.sessions + kept).sorted { $0.startedAt > $1.startedAt }
@@ -4814,7 +4861,9 @@ final class YapAppModel: ObservableObject {
         turns = store.loadTurns()
         // Ambient Listening keeps no audio. Any that is filed under what is forgotten, and
         // is no meeting's here, goes with it all the same.
-        for session in Set(removing.compactMap(\.sessionId)) where !meetings.contains(where: { $0.id == session }) {
+        finishLoadingMeetings()
+        for session in Set(removing.compactMap(\.sessionId))
+        where hasAllMeetings && !meetings.contains(where: { $0.id == session }) {
             YapMeetingAudioRecorder.shared.remove(meeting: session)
         }
         recapEngine.clearCache()
@@ -4907,6 +4956,7 @@ final class YapAppModel: ObservableObject {
     func markTurn(_ id: UUID) {
         guard !settings.privacyLockEnabled, store.isPrivacyLockConfirmedOff(), let turn = turns.first(where: { $0.id == id }),
               !bookmarks.contains(where: { abs($0.timestamp.timeIntervalSince(turn.timestamp)) < 1 }) else { return }
+        finishLoadingMeetings()
         let meeting = turn.sessionId.flatMap { id in meetings.first { $0.id == id } }
         store.appendBookmark(YapMomentBookmark(
             timestamp: turn.timestamp, source: meeting == nil ? .ambient : .meeting, sessionId: meeting?.id,
@@ -6434,6 +6484,7 @@ extension YapAppModel {
     /// began before it and went on into it goes as a whole. Also under Privacy Lock: it only takes away.
     func strike(from start: Date, to end: Date) {
         let now = Date()
+        finishLoadingMeetings()
         // Still being said, or on its way to be read.
         if end > now.addingTimeInterval(-YapGhostQuarantine.settleTime) {
             _ = speechService.dropAmbientWindow(from: start)

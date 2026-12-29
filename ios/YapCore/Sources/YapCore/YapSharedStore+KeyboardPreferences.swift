@@ -42,6 +42,7 @@ public extension YapSharedStore {
             return decoded
         }
         if let data = keyboardPreferencesDefaults?.data(forKey: Self.keyboardPreferencesKey),
+           Self.fits(data, inFile: keyboardPreferencesFileURL.lastPathComponent),
            let decoded = try? decoder.decode(YapKeyboardPreferences.self, from: data) {
             return decoded
         }
