@@ -210,6 +210,16 @@ public enum YapChangelog {
     public static let entries: [YapChangelogEntry] = [
         YapChangelogEntry(
             version: "0.1.88",
+            build: 48,
+            date: "2026-12-29",
+            headline: "Faster launch and strict storage bounds across the app and alo Keyboard.",
+            highlights: [
+                YapChangelogHighlight("Bounded Meetings & Safer Launch", "Keeps meetings storage bounded at 500 entries / 16 MB, loads the list off the main thread, and waits for loading to finish before cleanup so meeting audio is never dropped.", category: .meetings),
+                YapChangelogHighlight("Protected Keyboard & Shared Storage", "Enforces strict per-file size limits across App Group storage so oversized or damaged files can never crash alo or alo Keyboard, and fails closed into Privacy Lock if settings are unreadable.", category: .privacy)
+            ]
+        ),
+        YapChangelogEntry(
+            version: "0.1.88",
             build: 47,
             date: "2026-12-29",
             headline: "Balanced vertical optical alignment for the alo app icon across iPhone and Apple Watch.",

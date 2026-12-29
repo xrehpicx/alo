@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.1.114 · Dec 29, 2026
+
+- **Call Recording Prompt & Auto-Stop (macOS, PR #10):**
+  - Offers to record calls automatically when a call starts on Mac and stops cleanly when the call ends, with muted-browser grace windows (`45 s` / `60 s`), live CoreAudio call probing, and a fail-closed `MeetingStartGate` that honors Privacy Lock and Ghost Mode end-to-end.
+- **Storage, Crash-Recovery & Startup Hardening (macOS, iOS, Android — 22 Root-Cause Fixes):**
+  - **Fixes runaway meeting WAV chunk creation & self-heals damaged folders (macOS):** `MeetingRecorder.appendSilenceGap` now reacquires the rotated chunk handle on each iteration, `PCM16WAVFile` throws on writes after `close()`, chunk indices advance before manifest writes, audio gap padding is safely capped with a free-disk brake, and zero-frame WAV folders self-heal cleanly.
+  - **Non-blocking startup & bounded recovery (macOS):** Moves `scanRecoverableSessions` off the main thread with bounded manifest/WAV repair, bounded session/retention/ambient sweeps, and preserves existing `audio.m4a` archives when resuming single-mic meetings.
+  - **Fail-closed bounded config, history, cues & Collab storage (macOS + CLI):** Caps `config.json` reads at `4 MB` in both `alo` and `bin/yap.js` (failing closed into Privacy Lock on unreadable/oversized/corrupt config without overwriting bad files), refuses to truncate or overwrite unreadable/oversized `history.jsonl`, caps `cues.json` at `8 MB` with quarantine, and adds chunk sidecar recovery plus streaming `256 KB` SHA-256 and strict package caps in `CollabRoomStorage`.
+  - **Bounded shared stores & non-blocking launch (iOS):** Caps `meetings.json` at 500 entries / `16 MB` with off-main `.utility` loading and a cleanup barrier that never deletes audio before load finishes, replaces unbounded App Group reads in `YapSharedStore` with explicit per-key byte caps (`2 MB` / `8 MB` / `16 MB`), and fails closed into Privacy Lock on oversized `settings.json` in both the app and `YapKeyboard.appex`.
+  - **Bounded local stores & LAN HTTP body cap (Android):** Adds shared length-checked streaming file reads/writes (`BoundedFiles`) across all local stores, fails closed on unreadable/oversized Privacy Lock and Ghost Mode state, moves notes loading off the main thread, and enforces streaming `40 MB` body + `64 KB` error-body caps in `LanHttp`.
+- **alo for iOS `0.1.88` (Build 48):**
+  - Faster, non-blocking launch with bounded `meetings.json` storage (up to 500 meetings / `16 MB`) and a launch cleanup barrier that protects meeting audio while loading.
+  - Explicit per-store byte caps across App Group storage so oversized or damaged files never crash the app or `alo` Keyboard, with fail-closed Privacy Lock on oversized settings.
+
 ## 0.1.113 · Dec 29, 2026
 
 - **Multi-Model On-Device MLX Image Picker (macOS):**
