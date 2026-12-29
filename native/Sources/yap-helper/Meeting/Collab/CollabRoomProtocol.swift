@@ -25,6 +25,11 @@ enum CollabRoomConstants {
     /// Peer chunks rotate faster than local ones so a crash loses at most this much peer audio.
     static let peerChunkFrames: Int64 = 30 * 16_000
     static let packageChunkBytes = 256 * 1024
+    /// The transcript and the embeddings are decoded in memory, so each has to stay small.
+    static let packageJSONMaxBytes = 32 * 1024 * 1024
+    /// The room mix is AAC at 48 kbps, about 22 MB an hour: this is two days of it.
+    static let packageAudioMaxBytes = 1024 * 1024 * 1024
+    static let packageMaxBytes = packageAudioMaxBytes + packageJSONMaxBytes
     static let catchUpTTL: TimeInterval = 7 * 24 * 60 * 60
     /// Seconds of voice-band envelope exchanged for the simultaneous-start room check.
     static let mergeProbeSeconds: Double = 16
@@ -653,5 +658,39 @@ private struct ByteReader {
 extension Data {
     var sha256Hex: String {
         SHA256.hash(data: self).map { String(format: "%02x", $0) }.joined()
+    }
+}
+
+/// The size and SHA-256 of a file, read a piece at a time so that its size never matters to memory.
+struct CollabFileDigest: Equatable {
+    static let pieceBytes = 256 * 1024
+
+    let size: Int
+    /// Lowercase hex.
+    let sha256: String
+
+    /// Throws for a file larger than `maxBytes`, also when it only grew that large on the way.
+    init(of url: URL, maxBytes: Int) throws {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        var info = stat()
+        guard fstat(handle.fileDescriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size <= maxBytes else {
+            throw CollabError.storage("\(url.lastPathComponent) is too large to share.")
+        }
+        var hasher = SHA256()
+        var total = 0
+        while true {
+            // Each piece is let go before the next one is read.
+            let count = try autoreleasepool { () throws -> Int in
+                guard let piece = try handle.read(upToCount: Self.pieceBytes) else { return 0 }
+                hasher.update(data: piece)
+                return piece.count
+            }
+            if count == 0 { break }
+            total += count
+            guard total <= maxBytes else { throw CollabError.storage("\(url.lastPathComponent) is too large to share.") }
+        }
+        size = total
+        sha256 = hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 }
