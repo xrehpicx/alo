@@ -164,6 +164,21 @@ class SealedTransportTest {
     private val pins = Pins()
     private var here = 1_800_000_000_000
     private fun phone(mac: MacHttp) = SealedTransport(mac, pins) { here }
+    /** Sealing a request mustn't lose how much may come back. */
+    @Test fun whatMayComeBackIsKeptThroughSealing() {
+        val asked = mutableListOf<Pair<String, Int>>()
+        val pins = object : SealPins {
+            override fun has(keyName: String) = false
+            override fun keep(keyName: String) = Unit
+        }
+        val transport = SealedTransport({ request, _, _ ->
+            asked += request.path to request.maxBytes
+            MacAnswer(if (request.path == SealedSync.HELLO_PATH) 404 else 200, mapOf(SealedSync.ADVERTISEMENT to "2"))
+        }, pins)
+        transport.send(MacRequest("POST", "/v1/sync", maxBytes = 1_234), token, "mac", 1)
+        assertEquals(listOf(SealedTransport.PING_PATH to 64 * 1024, SealedSync.HELLO_PATH to 64 * 1024, "/v1/sync" to 1_234), asked)
+    }
+
     private fun SealedTransport.sync(text: String = "hello") = String(send(MacRequest("POST", "/v1/sync", text.toByteArray()), token, "mac", 1).body)
     private fun refuses(message: String, block: () -> Unit) = assertEquals(message, assertThrows(MacSyncException::class.java, block).message)
 

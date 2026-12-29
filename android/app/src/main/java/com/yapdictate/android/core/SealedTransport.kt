@@ -19,6 +19,8 @@ internal class MacRequest(
     val readTimeoutMs: Int = 8_000,
     /** Lets whoever asked hang up before there's an answer. */
     val call: MacCall? = null,
+    /** The longest answer that's read. Anybody on the network may be the one who answers. */
+    val maxBytes: Int = SealedSync.MAX_BYTES,
 )
 
 /** One request that's on its way, for as long as it is. Any thread. */
@@ -97,7 +99,7 @@ internal class SealedTransport(
         val keys = Keys(token)
         if (mustSeal(keys)) return sendSealed(request, keys, host, port)
         val canSeal = synchronized(lock) { advertised["$host:$port"] }
-            ?: SealedSync.isAdvertised(sendOpen(MacRequest("GET", PING_PATH), host, port).headers)
+            ?: SealedSync.isAdvertised(sendOpen(MacRequest("GET", PING_PATH, maxBytes = SMALL_ANSWER), host, port).headers)
         if (canSeal && hello(keys, host, port)) return sendSealed(request, keys, host, port)
 
         // Looked at again here: another request may have sealed the pairing in the meantime.
@@ -132,7 +134,7 @@ internal class SealedTransport(
     /** True once the Mac has proved it holds the key; false for one from before this. */
     private fun hello(keys: Keys, host: String, port: Int): Boolean {
         val header = try {
-            exchange(MacRequest("POST", SealedSync.HELLO_PATH), keys, host, port).first
+            exchange(MacRequest("POST", SealedSync.HELLO_PATH, maxBytes = SMALL_ANSWER), keys, host, port).first
         } catch (e: NotKnownHere) {
             note(false, host, port)
             return false
@@ -179,7 +181,7 @@ internal class SealedTransport(
     }
 
     private fun MacRequest.with(body: ByteArray, headers: Map<String, String>) =
-        MacRequest(method, path, body, headers, connectTimeoutMs, readTimeoutMs, call)
+        MacRequest(method, path, body, headers, connectTimeoutMs, readTimeoutMs, call, maxBytes)
 
     private fun session(keys: Keys) = synchronized(lock) { sessions[keys.name] }
 
@@ -194,6 +196,8 @@ internal class SealedTransport(
 
     companion object {
         const val PING_PATH = "/v1/ping"
+        /** For what's asked before it's known who answers, some of it of a whole network at once: a name, a key or a token. */
+        const val SMALL_ANSWER = 64 * 1024
         /** A Mac that could do this, or something pretending to be it, now says it can't. */
         const val NO_LONGER_SEALED = "Your Mac stopped encrypting sync, so nothing was sent. Update alo on your Mac."
         const val NOT_RECOGNIZED = "Your Mac doesn't recognize this phone. If you removed it there, unpair and pair again."

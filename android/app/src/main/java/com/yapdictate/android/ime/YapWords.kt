@@ -3,6 +3,8 @@ package com.yapdictate.android.ime
 import android.content.Context
 import android.util.Log
 import androidx.compose.ui.geometry.Offset
+import com.yapdictate.android.core.readOrSetAside
+import com.yapdictate.android.core.writeBytesBounded
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -84,6 +86,8 @@ internal class NextWords(private val bytes: ByteArray) {
  */
 object YapWords {
     private const val TAG = "YapWords"
+    /** [saveUser] keeps some 60,000 words and pairs at most: about 2 MB in a script of three bytes a letter. */
+    internal const val MAX_USER_BYTES = 4 * 1024 * 1024
 
     private class Data(
         val byLower: Map<String, WordEntry>,
@@ -127,7 +131,7 @@ object YapWords {
                 context.assets.open("dict/en_glide.txt").bufferedReader().use { it.readText() },
                 context.assets.open("dict/en_pairs.txt").bufferedReader().use { it.readText() },
             )
-            loadUser(context)
+            loadUser(userFile(context))
             warmUpGlide()
             Log.d(TAG, "loaded ${data?.byLower?.size} words in ${System.currentTimeMillis() - started}ms")
         }
@@ -181,15 +185,11 @@ object YapWords {
 
     private fun userFile(context: Context) = File(context.filesDir, "yap_store/keyboard_learned.json")
 
-    private fun loadUser(context: Context) {
-        val f = userFile(context)
-        if (!f.exists()) return
-        runCatching {
-            val learned = json.decodeFromString<LearnedWords>(f.readText())
-            userFreq.putAll(learned.unigrams)
-            learned.bigrams.forEach { (k, v) -> bigrams[k] = ConcurrentHashMap(v) }
-            learned.swaps.forEach { (k, v) -> swaps[k] = ConcurrentHashMap(v) }
-        }
+    internal fun loadUser(file: File) {
+        val learned = readOrSetAside(file, MAX_USER_BYTES) { json.decodeFromString<LearnedWords>(it) } ?: return
+        userFreq.putAll(learned.unigrams)
+        learned.bigrams.forEach { (k, v) -> bigrams[k] = ConcurrentHashMap(v) }
+        learned.swaps.forEach { (k, v) -> swaps[k] = ConcurrentHashMap(v) }
     }
 
     fun saveUser(context: Context) {
@@ -202,11 +202,7 @@ object YapWords {
                 .take(4_000)
                 .associate { (k, v) -> k to v.entries.sortedByDescending { it.value }.take(12).associate { it.key to it.value } }
             val sw = swaps.entries.sortedByDescending { e -> e.value.values.sum() }.take(500).associate { (k, v) -> k to v.toMap() }
-            val f = userFile(context)
-            f.parentFile?.mkdirs()
-            val tmp = File(f.parentFile, f.name + ".tmp")
-            tmp.writeText(json.encodeToString(LearnedWords.serializer(), LearnedWords(uni, bi, sw)))
-            tmp.renameTo(f)
+            writeBytesBounded(userFile(context), json.encodeToString(LearnedWords.serializer(), LearnedWords(uni, bi, sw)).encodeToByteArray(), MAX_USER_BYTES)
         }
     }
 

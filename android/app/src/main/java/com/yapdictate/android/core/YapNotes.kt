@@ -142,7 +142,7 @@ class YapNotes internal constructor(
     @Synchronized
     private fun write() {
         if (isLocked() || unreadable) return
-        runCatching { seal(_notes.value) }
+        runCatching { seal(_notes.value) }.onFailure { logNotWritten(sealed, it) }
     }
 
     private fun seal(notes: List<YapNote>) {
@@ -157,9 +157,10 @@ class YapNotes internal constructor(
         unreadable = false
         // Once sealed, never fall back to an older plaintext copy or overwrite unreadable notes.
         val existing = runCatching {
-            val bytes = vault.read(sealed) ?: if (file.exists()) file.readBytes() else return emptyList()
+            val bytes = vault.read(sealed) ?: if (file.exists()) readBytesBounded(file, Vault.MAX_BYTES) else return emptyList()
             json.decodeFromString(list, bytes.decodeToString()).sortedWith(ORDER)
         }.getOrElse {
+            logUnreadable(if (sealed.exists()) sealed else file, it)
             unreadable = true
             return emptyList()
         }

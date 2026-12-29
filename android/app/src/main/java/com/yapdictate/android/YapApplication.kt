@@ -57,7 +57,7 @@ import com.yapdictate.android.speech.YapMic
 import com.yapdictate.android.gestures.KnockListener
 import com.yapdictate.android.gestures.YapGestures
 import com.yapdictate.android.ghost.GhostBluetooth
-import com.yapdictate.android.ghost.GhostState
+import com.yapdictate.android.ghost.GhostFile
 import com.yapdictate.android.ghost.YapGhost
 import com.yapdictate.android.service.SoundPack
 import com.yapdictate.android.service.YapAmbientService
@@ -107,8 +107,6 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.launch
 import java.io.File
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.encodeToString
-import kotlinx.serialization.json.Json
 
 class YapApplication : Application() {
     lateinit var repository: YapRepository
@@ -117,8 +115,8 @@ class YapApplication : Application() {
         private set
     lateinit var macCompute: YapMacCompute
         private set
-    lateinit var notes: YapNotes
-        private set
+    /** Read in the background as alo starts, as there may be many. Whoever needs them before that waits for them. */
+    val notes by lazy { YapNotes(this, scope) }
     lateinit var haptics: YapHaptics
         private set
     lateinit var tts: YapTtsSpeaker
@@ -238,7 +236,7 @@ class YapApplication : Application() {
         scope.launch { repository.settings.collect { Swing.isCalm = it.style == YapStyle.ORIGINALS } }
         syncClient = YapMacSyncClient(this, repository)
         macCompute = YapMacCompute(syncClient, repository, scope)
-        notes = YapNotes(this, scope)
+        scope.launch(Dispatchers.IO) { notes }
         haptics = YapHaptics(this, repository)
         tts = YapTtsSpeaker(this)
         sounds = YapSounds(this, scope)
@@ -340,19 +338,11 @@ class YapApplication : Application() {
 
     /** Whether it's on, and until when, is all that's written down. */
     private fun openGhost(): YapGhost {
-        val file = File(filesDir, "yap_store/ghost.json")
-        val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+        val file = GhostFile(File(filesDir, "yap_store/ghost.json"))
         return YapGhost(
             GhostBluetooth(this), scope,
-            stored = runCatching { json.decodeFromString<GhostState>(file.readText()) }.getOrNull(),
-            save = { state ->
-                runCatching {
-                    file.parentFile?.mkdirs()
-                    val tmp = File(file.parentFile, "${file.name}.tmp")
-                    tmp.writeText(json.encodeToString(state))
-                    tmp.renameTo(file)
-                }
-            },
+            stored = file.read(),
+            save = file::save,
             tokens = { listOfNotNull(repository.syncState.value.token) },
             isLocked = { repository.isPrivacyLocked() },
             uptime = SystemClock::elapsedRealtime,

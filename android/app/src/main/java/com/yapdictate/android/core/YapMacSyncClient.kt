@@ -352,7 +352,7 @@ class YapMacSyncClient(
                         val candidate = "$prefix.$lastOctet"
                         if (!isPortOpen(candidate, YAP_SYNC_DEFAULT_PORT, timeoutMs = 240)) return@withPermit null
                         val ping = runCatching {
-                            val ping = MacRequest("GET", SealedTransport.PING_PATH, connectTimeoutMs = 900, readTimeoutMs = 1_500)
+                            val ping = MacRequest("GET", SealedTransport.PING_PATH, connectTimeoutMs = 900, readTimeoutMs = 1_500, maxBytes = SealedTransport.SMALL_ANSWER)
                             json.decodeFromString<YapSyncPing>(textOf(http(ping, candidate, YAP_SYNC_DEFAULT_PORT)))
                         }.getOrNull() ?: return@withPermit null
                         if (!ping.isYap) return@withPermit null
@@ -424,7 +424,7 @@ class YapMacSyncClient(
     suspend fun ping(host: String, port: Int = YAP_SYNC_DEFAULT_PORT): Result<YapSyncPing> =
         withContext(Dispatchers.IO) {
             runCatching {
-                val answer = transport.sendOpen(MacRequest("GET", SealedTransport.PING_PATH), host, port)
+                val answer = transport.sendOpen(MacRequest("GET", SealedTransport.PING_PATH, maxBytes = SealedTransport.SMALL_ANSWER), host, port)
                 val ping = json.decodeFromString<YapSyncPing>(textOf(answer))
                 require(ping.isYap) { "Host is not running alo." }
                 ping
@@ -482,7 +482,7 @@ class YapMacSyncClient(
         // No network of yours, just whoever is close by.
         if (lan.locate(host).isLinkLocalAddress) throw MacSyncException("alo only pairs without encryption on your own Wi-Fi or Tailscale. Update alo on your Mac to pair with it here.")
         val req = YapSyncPairRequest(pin = pin, deviceName = deviceName, deviceId = repository.syncState.value.deviceId)
-        val answer = transport.sendOpen(MacRequest("POST", "/v1/pair", json.encodeToString(req).toByteArray()), host, port)
+        val answer = transport.sendOpen(MacRequest("POST", "/v1/pair", json.encodeToString(req).toByteArray(), maxBytes = SealedTransport.SMALL_ANSWER), host, port)
         val resp = json.decodeFromString<YapSyncPairResponse>(textOf(answer, refused = SealedPairingClient.WRONG_PIN))
         val saved = repository.savePairing {
             it.copy(
@@ -675,7 +675,7 @@ class YapMacSyncClient(
         val state = repository.syncState.value
         val host = state.host?.takeIf { state.isPaired } ?: return false
         return runCatching {
-            val ping = MacRequest("GET", SealedTransport.PING_PATH, connectTimeoutMs = 800, readTimeoutMs = 1_200)
+            val ping = MacRequest("GET", SealedTransport.PING_PATH, connectTimeoutMs = 800, readTimeoutMs = 1_200, maxBytes = SealedTransport.SMALL_ANSWER)
             json.decodeFromString<YapSyncPing>(textOf(transport.sendOpen(ping, host, state.port))).run { isYap && computeAvailable }
         }.getOrDefault(false)
     }

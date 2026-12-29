@@ -5,6 +5,9 @@ import android.util.Log
 import com.k2fsa.sherpa.onnx.SpeakerEmbeddingExtractor
 import com.k2fsa.sherpa.onnx.SpeakerEmbeddingExtractorConfig
 import com.yapdictate.android.core.CapturePass
+import com.yapdictate.android.core.asidesOf
+import com.yapdictate.android.core.readOrSetAside
+import com.yapdictate.android.core.writeBytesBounded
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -131,7 +134,7 @@ open class Speakers internal constructor(private val log: (String) -> Unit) {
 
     internal fun open(store: File) {
         storeFile = store
-        _profiles.value = runCatching { json.decodeFromString<VoiceStore>(storeFile.readText()).voices }.getOrDefault(emptyList())
+        _profiles.value = readOrSetAside(store, MAX_STORE_BYTES) { json.decodeFromString<VoiceStore>(it).voices }.orEmpty()
     }
 
     private fun model(): SpeakerEmbeddingExtractor? {
@@ -333,6 +336,8 @@ open class Speakers internal constructor(private val log: (String) -> Unit) {
         _profiles.value = _profiles.value.filterNot { it.id == profileId }
         clusters.filter { it.profileId == profileId }.forEach { it.profileId = null }
         save()
+        // It may be in one of these too, and there's no telling.
+        asidesOf(storeFile).forEach { it.delete() }
     }
 
     private fun publishSession() {
@@ -341,10 +346,7 @@ open class Speakers internal constructor(private val log: (String) -> Unit) {
 
     private fun save() {
         runCatching {
-            storeFile.parentFile?.mkdirs()
-            val tmp = File(storeFile.parentFile, storeFile.name + ".tmp")
-            tmp.writeText(json.encodeToString(VoiceStore.serializer(), VoiceStore(_profiles.value)))
-            tmp.renameTo(storeFile)
+            writeBytesBounded(storeFile, json.encodeToString(VoiceStore.serializer(), VoiceStore(_profiles.value)).encodeToByteArray(), MAX_STORE_BYTES)
         }
     }
 
@@ -401,6 +403,8 @@ open class Speakers internal constructor(private val log: (String) -> Unit) {
     }
 
     private companion object {
+        /** Room for some 600 voices, at 6 KB each. */
+        const val MAX_STORE_BYTES = 4 * 1024 * 1024
         const val MODEL = "models/campplus_en_voxceleb_16k.onnx"
         /** Same voice within a session, for a clip with ≥ 2 s of speech (shorter clips get a lower bar). */
         const val SESSION_MATCH = 0.45f
