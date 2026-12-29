@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.1.115 · Dec 29, 2026
+
+- **Morphing `alo` SVG Menu Bar Icon (macOS):**
+  - Replaced the generic menu bar glyph with the canonical `alo` cursive lettering drawn crisply in vector at `26×18 pt` across 7 states: **Ready (`alo`)**, **Dictating (`a|||o` animated waveform)**, **Recording Meeting (`al●` breathing record core)**, **Transcribing (`•l•` flowing pulse)**, **Needs Attention (`a!o`)**, **Ambient (`alo` with sound arcs)**, and **Paused** (dimmed).
+  - Strictly `0.00%` idle CPU (animation timer runs only during active states and disables cleanly under Reduce Motion), with Nearby Ambient presence badges and a private unread Chats dot.
+- **Low-Permission Dictation & Gradual Permissions UX (macOS, PR #11):**
+  - Dictate out of the box with Microphone permission alone — when Accessibility / app-control permission isn't granted (or an app isn't allowed under Choose Apps, including indeterminate macOS 27.3+ apps), `alo` copies the text cleanly and shows a corner Ready-to-Paste card with plain shortcuts that work without Accessibility.
+  - Explains what each permission unlocks only when a feature needs it (Setup, Settings, Rewrite Selection, Scan to Cursor, System Audio Recording, Local Network), switches shortcuts live on grant/revoke without restarting, and enforces a fail-closed `MacPrivacyPass` right before clipboard, `⌘V`, live typing, card, and history while keeping Ambient Vault scoped to Ambient recordings.
+- **Local Dictation Polish Reliability & Accuracy Fixes (macOS):**
+  - Prefers `Gemma 4 E2B` over heavier cached models (such as `LFM 2.5 8B-A1B`) in Auto mode while Dictation Polish is on (honoring manual model picks), widens key-up polish wait from `30 ms` to `250 ms` (`400 ms` before auto-send, adjusted for ASR latency) with a post-wait Privacy Lock recheck, and tunes `DictationRewriter` guards so valid verb-form, apostrophe, and phrasing fixes land instead of no-oping while still blocking hallucinations and meaning flips.
+  - Polishes short `<5`-word clauses alongside their neighbor without rewriting settled text, allows polish to add missing trailing `.`/`?`, fixes sentence-position capitalization (preserving `iPhone`, `npm`, and proper nouns), and keeps trailing punctuation when stripping fillers.
+- **Speak-an-Image Near-White Guard & `alo` Wording Cleanup (macOS + iOS):**
+  - Guards Speak-an-Image against blown-out near-white frame collapses (`meanLightness > 0.94` or `nearWhiteFraction > 0.90`) with an automatic balanced-midtone retry and toned prompt framing.
+  - Updated user-facing Compute Servers & Hooks copy across macOS and iOS from `yap server` / `yap hook` to `alo server` / `alo hook`.
+- **alo for iOS `0.1.88` (Build 49):**
+  - Updated Linux Compute Server pairing, status, and Privacy Lock copy to use consistent `alo server` wording across Settings and pairing flows.
+
 ## 0.1.114 · Dec 29, 2026
 
 - **Call Recording Prompt & Auto-Stop (macOS, PR #10):**

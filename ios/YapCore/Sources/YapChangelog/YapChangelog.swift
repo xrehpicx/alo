@@ -210,6 +210,15 @@ public enum YapChangelog {
     public static let entries: [YapChangelogEntry] = [
         YapChangelogEntry(
             version: "0.1.88",
+            build: 49,
+            date: "2026-12-29",
+            headline: "Consistent alo server wording across Linux Compute Server setup and Privacy Lock settings.",
+            highlights: [
+                YapChangelogHighlight("alo Server Copy Polish", "Updated Linux Compute Server pairing instructions, error messages, and Privacy Lock descriptions to consistently use alo server commands.", category: .app)
+            ]
+        ),
+        YapChangelogEntry(
+            version: "0.1.88",
             build: 48,
             date: "2026-12-29",
             headline: "Faster launch and strict storage bounds across the app and alo Keyboard.",
