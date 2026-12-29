@@ -260,6 +260,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private var loadGeneration = 0
     private var hotkey: HotkeyMonitor!
     private var statusItem: NSStatusItem!
+    private lazy var menuBarIcon = MenuBarIconAnimator(display: { [weak self] in self?.statusItem?.button?.image = $0 })
     private var permissionTimer: Timer?
     private var signalSources: [DispatchSourceSignal] = []
     private var store: AppStore!
@@ -663,7 +664,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
         runBackgroundDataMigrationsIfNeeded()
 
-        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        // As wide as the lettering, which is the same in every state, plus the clock of a minimized meeting.
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        statusItem.button?.imagePosition = .imageOnly
         statusItem.button?.toolTip = "alo"
         let menu = NSMenu()
         menu.autoenablesItems = false
@@ -808,6 +811,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
 
     func applicationWillTerminate(_ notification: Notification) {
         ResourceUsageMonitor.shared.stop()
+        menuBarIcon.stop()
         store?.spaces.stop()
         store?.mesh.stop()
         MainActor.assumeIsolated { store?.ambientEvents.stop() }
@@ -5178,16 +5182,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         case .recording: icon = .recording
         case .transcribing: icon = .transcribing
         case .idle:
-            if meetingController.isRecording { icon = meetingController.isPaused ? .attention : .recording }
+            if meetingController.isRecording { icon = meetingController.isPaused ? .attention : .recordingMeeting }
             else if meetingController.isFinalizing { icon = .transcribing }
-            else { icon = config.paused ? .off : isReady ? .idle : .attention }
+            else if config.paused { icon = .off }
+            else if !isReady { icon = .attention }
+            else { icon = ambSnap.isActivelyListening && !ambSnap.isWithoutMicrophone ? .ambient : .idle }
         }
         let nearbyBadge: MenuBarIcon.NearbyAmbientBadge = {
             let listeners = store?.nearbyAmbientListeners ?? []
             guard !listeners.isEmpty else { return .none }
             return listeners.allSatisfy(\.isConfirmedMuted) ? .muted : .listening
         }()
-        statusItem?.button?.image = MenuBarIcon.image(for: icon, nearbyAmbient: nearbyBadge, hasUnread: (store?.mesh.unreadChats ?? 0) > 0)
+        menuBarIcon.show(.init(state: icon, nearbyAmbient: nearbyBadge, hasUnread: (store?.mesh.unreadChats ?? 0) > 0))
         updateMeetingStatusBarButton()
         if phase.isIdle {
             nearbyAmbientToast.flushDeferredIfEligible(
@@ -6726,11 +6732,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     }
 
     private func updateMeetingStatusBarButton() {
-        guard let statusItem, let button = statusItem.button else { return }
+        guard let button = statusItem?.button else { return }
         if meetingController.isRecording && !shouldShowMeetingHUD {
             let clock = MeetingFormatting.clock(meetingController.elapsedSeconds)
             let isPaused = meetingController.isPaused
-            statusItem.length = NSStatusItem.variableLength
             button.imagePosition = .imageLeading
             let attr = NSMutableAttributedString(
                 string: isPaused ? " ⏸ " : " ● ",
@@ -6750,7 +6755,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 ? "alo — Meeting Paused (\(clock)). Click for controls."
                 : "alo — Recording Meeting (\(clock)). Click for controls."
         } else {
-            statusItem.length = NSStatusItem.squareLength
+            button.imagePosition = .imageOnly
             button.attributedTitle = NSAttributedString(string: "")
             button.title = ""
             button.toolTip = meetingController.isRecording
