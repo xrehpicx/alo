@@ -54,67 +54,97 @@ actor ClausePolisher {
         key.ending.last.map { ".!?\"')]”’,;:".contains($0) } ?? false
     }
 
+    /// The marks a polish may close a take with that came without one.
+    static let closers = ".!?"
+
     /// `text` with every clause polished, reusing whatever is locked or already being worked on.
     func polish(
-        _ text: String, takeID: UInt64, scope: Int, priority: String?, using polish: @escaping Polish
+        _ text: String, takeID: UInt64, scope: Int, priority: String?, closers: String = ClausePolisher.closers,
+        using polish: @escaping Polish
     ) async -> String {
         if takeID != ledger.takeID { beginTake(takeID) }
         let clauses = ClauseSplitter.split(text)
         let keys = clauses.map { ClauseLedger.key(for: $0.text, scope: scope) }
 
         // The recognizer changed its mind about these words, or the speaker took them back.
-        let wanted = Set(keys)
+        let openings = clauses.map { clause in clause.opening.map { ClauseLedger.key(for: $0, scope: scope) } }
+        let wanted = Set(keys).union(openings.compactMap { $0 })
         for (key, entry) in running where !wanted.contains(key) {
             entry.task.cancel()
             running.removeValue(forKey: key)
         }
-        for (clause, key) in zip(clauses, keys)
+        for ((clause, key), opening) in zip(zip(clauses, keys), openings)
         where clause.polishable && ledger.text(for: key, takeID: takeID) == nil && running[key] == nil {
-            start(clause.text, key: key, takeID: takeID, priority: priority, using: polish)
+            start(clause, key: key, opening: opening, takeID: takeID, priority: priority, using: polish)
         }
         for key in keys {
             guard !Task.isCancelled else { break }
             await running[key]?.task.value
         }
-        return assemble(clauses, keys: keys, takeID: takeID)
+        return assemble(clauses, keys: keys, scope: scope, takeID: takeID, closers: closers)
     }
 
     /// `text` with the clauses locked so far, and the rest as it came. Starts and awaits nothing.
-    func settled(_ text: String, takeID: UInt64, scope: Int) -> String {
+    func settled(_ text: String, takeID: UInt64, scope: Int, closers: String = ClausePolisher.closers) -> String {
         guard takeID == ledger.takeID, ledger.count > 0 else { return text }
         let clauses = ClauseSplitter.split(text)
-        return assemble(clauses, keys: clauses.map { ClauseLedger.key(for: $0.text, scope: scope) }, takeID: takeID)
+        return assemble(
+            clauses, keys: clauses.map { ClauseLedger.key(for: $0.text, scope: scope) }, scope: scope, takeID: takeID,
+            closers: closers)
     }
 
-    private func assemble(_ clauses: [ClauseSplitter.Clause], keys: [ClauseLedger.Key], takeID: UInt64) -> String {
-        zip(clauses, keys).map { clause, key in
-            let locked = clause.polishable ? ledger.text(for: key, takeID: takeID) : nil
-            return (locked.map { Self.matchingOpening(of: clause.text, in: $0) } ?? clause.text) + clause.separator
+    private func assemble(
+        _ clauses: [ClauseSplitter.Clause], keys: [ClauseLedger.Key], scope: Int, takeID: UInt64, closers: String
+    ) -> String {
+        zip(clauses, keys).enumerated().map { index, entry in
+            let (clause, key) = entry
+            guard clause.polishable else { return clause.text + clause.separator }
+            let opening = clause.opening.map { ClauseLedger.key(for: $0, scope: scope) }
+            guard let locked = ledger.text(for: key, takeID: takeID)
+                ?? withSettledOpening(clause, opening: opening, takeID: takeID) else { return clause.text + clause.separator }
+            // The recognizer may since have joined or split the sentence, which moves its capital,
+            // and what ended the take when this was polished may be in the middle of it by now.
+            let isLast = index == clauses.count - 1
+            return ClauseSplitter.restoringEdges(of: clause.text, in: locked, closers: isLast ? closers : "") + clause.separator
         }.joined()
     }
 
-    /// The recognizer may since have joined or split the sentence, which moves only its capital.
-    private static func matchingOpening(of source: String, in locked: String) -> String {
-        guard let wanted = source.first, let has = locked.first, wanted != has,
-              wanted.lowercased() == has.lowercased() else { return locked }
-        return String(wanted) + locked.dropFirst()
+    /// The part of `clause` that settled before its last few words were said, with those as they came.
+    private func withSettledOpening(
+        _ clause: ClauseSplitter.Clause, opening: ClauseLedger.Key?, takeID: UInt64
+    ) -> String? {
+        guard let said = clause.opening, let opening, let settled = ledger.text(for: opening, takeID: takeID) else { return nil }
+        return settled + clause.text.dropFirst(said.count)
     }
 
     private func start(
-        _ source: String, key: ClauseLedger.Key, takeID: UInt64, priority: String?, using polish: @escaping Polish
+        _ clause: ClauseSplitter.Clause, key: ClauseLedger.Key, opening: ClauseLedger.Key?, takeID: UInt64,
+        priority: String?, using polish: @escaping Polish
     ) {
         nextID &+= 1
         let id = nextID
+        let before = opening.flatMap { running[$0]?.task }
         let task = Task(priority: .userInitiated) {
-            let answer = await polish(Request(text: source, priority: priority))
-            self.finish(id: id, key: key, source: source, answer: Task.isCancelled ? nil : answer, takeID: takeID)
+            // The closing words are read together with the clause before them. When that one is
+            // settled, or about to be, it is read as it settled and is not written again.
+            await before?.value
+            let settled = self.withSettledOpening(clause, opening: opening, takeID: takeID)
+            let source = settled ?? clause.text
+            let answer = Task.isCancelled ? nil : await polish(Request(text: source, priority: priority))
+            self.finish(
+                id: id, key: key, source: source, answer: Task.isCancelled ? nil : answer,
+                keeping: settled == nil ? nil : opening, takeID: takeID)
         }
         running[key] = Running(id: id, task: task)
     }
 
-    private func finish(id: UInt64, key: ClauseLedger.Key, source: String, answer: String?, takeID: UInt64) {
+    private func finish(
+        id: UInt64, key: ClauseLedger.Key, source: String, answer: String?, keeping opening: ClauseLedger.Key?, takeID: UInt64
+    ) {
         if running[key]?.id == id { running.removeValue(forKey: key) }
         guard let answer else { return }
-        ledger.lock(ClauseSplitter.restoringEdges(of: source, in: answer), for: key, takeID: takeID)
+        var text = ClauseSplitter.restoringEdges(of: source, in: answer, closers: Self.closers)
+        if let opening, let settled = ledger.text(for: opening, takeID: takeID), !text.hasPrefix(settled) { text = source }
+        ledger.lock(text, for: key, takeID: takeID)
     }
 }

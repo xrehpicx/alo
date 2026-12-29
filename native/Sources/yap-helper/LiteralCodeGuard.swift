@@ -16,9 +16,7 @@ enum LiteralCodeGuard {
         for phrase in softeners where occurrences(of: phrase, in: written) > occurrences(of: phrase, in: said) {
             return "literal_softened"
         }
-        if let opening = words(in: output).first, !articles.contains(opening),
-           !Set(words(in: input)).contains(opening)
-        {
+        if let opening = words(in: output).first, !articles.contains(opening), !mayOpen(opening, for: input) {
             return "literal_opening"
         }
         // In the order they were said: "rename fooBar to bazQux" is not "rename bazQux to fooBar".
@@ -31,6 +29,20 @@ enum LiteralCodeGuard {
         if saidNumbers != writtenNumbers, saidNumbers.sorted() == writtenNumbers.sorted() { return "literal_token" }
         return nil
     }
+
+    /// One of the words that were said, or the same said another way: "It is broken" → "It's broken",
+    /// "Is the tests passing" → "Are the tests passing".
+    private static func mayOpen(_ opening: String, for input: String) -> Bool {
+        let said = words(in: input)
+        if said.contains(opening) { return true }
+        if let first = said.first, agreements.contains(where: { $0.contains(first) && $0.contains(opening) }) { return true }
+        return Set(DictationRewriter.canonicalWords(input)).isSuperset(of: DictationRewriter.canonicalWords(opening))
+    }
+
+    /// Forms that differ only by who or how many they are about.
+    private static let agreements: [Set<String>] = [
+        ["is", "are"], ["was", "were"], ["do", "does"], ["don't", "doesn't"], ["has", "have"], ["this", "these"], ["that", "those"],
+    ]
 
     /// Flags, paths, file names, identifiers, operators and anything else whose spelling is its meaning.
     static func exactTokens(in text: String) -> [String] {

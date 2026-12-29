@@ -445,6 +445,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             postDefaultUpgradeNotification(polishUpgradeNotice)
         }
         SpeechRewriter.setPreferredModel(config.localLLMModel)
+        SpeechRewriter.setPolishesDictation(config.localPolish)
         LocalImageGenerator.setSelectedModel(config.localImageModel)
         VoiceLearningPolicy.shared.whenLocked(self) { [weak self] in self?.purgePauseRead() }
 
@@ -2110,6 +2111,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         if previous.localLLMModel != normalized.localLLMModel {
             SpeechRewriter.setPreferredModel(normalized.localLLMModel)
         }
+        SpeechRewriter.setPolishesDictation(normalized.localPolish)
         LocalImageGenerator.setSelectedModel(normalized.localImageModel)
         if !previous.localPolish && normalized.localPolish {
             warmLocalPolish()
@@ -3661,7 +3663,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         systemPacks.stopSpeaking()
         systemPacks.dictationWillBegin(config: config)
         // Wake a cached local MLX engine on key-down (never downloads) so its ~1.3 s boot finishes
-        // while the user is speaking instead of cold-starting after key-up and missing the 30 ms deadline.
+        // while the user is speaking instead of cold-starting after key-up and missing the polish deadline.
         if config.localPolish {
             Task(priority: .utility) { [weak self] in
                 guard let task = await SpeechRewriter.shared.prewarmForDictation(while: { [weak self] in
@@ -4535,13 +4537,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                             voiceCommands: activeVoiceCommands,
                             autoSendsReturn: self.config.sendsReturn(in: sendBundleID),
                             suppressPostActions: suppressLivePostActions)
-                        let polishDeadlineMs = SpeculativePolisher.polishKeyUpDeadlineMs(willPressReturn: willPressReturn)
+                        let polishDeadlineMs = SpeculativePolisher.polishKeyUpDeadlineMs(
+                            willPressReturn: willPressReturn, sinceKeyUpMs: Self.milliseconds(since: keyUpAt))
                         let resolution = await polisher.resolveFinalWithDeadline(
                             key: finalKey, context: finalContext, screen: screen,
                             deadlineMs: polishDeadlineMs)
                         let entry = resolution.deliveredEntry
                         if case .deadlineFallback = resolution {
                             Log.info("polish: missed \(polishDeadlineMs) ms deadline → delivering formatted text once")
+                        }
+                        // A lock may have come on while the polish was waited for. What a pause was read as
+                        // is then not given out, polished or not.
+                        if reusable != nil, let id = capturedStreamTakeID, !self.mayDeliverPauseRead(take: id) {
+                            self.liveTyper.cancel()
+                            self.liveTypingFocusSnapshot = nil
+                            Inserter.disarm(self.preparedDelivery)
+                            self.preparedDelivery = nil
+                            self.phase = .idle
+                            self.hud.hide()
+                            self.refresh()
+                            return
                         }
                         let output = entry.output
                         var translation: DictationTranslation?
@@ -6024,6 +6039,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     @objc private func toggleLocalPolish() {
         config.localPolish.toggle()
         Config.persist("localPolish", config.localPolish)
+        SpeechRewriter.setPolishesDictation(config.localPolish)
         if config.localPolish {
             warmLocalPolish()
         } else {

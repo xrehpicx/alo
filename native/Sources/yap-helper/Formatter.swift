@@ -321,7 +321,8 @@ enum Formatter {
         let matches = fillers.matches(in: input, range: input.fullRange)
         guard !matches.isEmpty else { return input }
         let quotedRanges = quotedSpan.matches(in: input, range: input.fullRange).map(\.range)
-        let hasDiacritics = input.unicodeScalars.contains { nonEnglishUmDiacritics.contains($0) }
+        // Read only for an "um" with no pause after it.
+        lazy var hasDiacritics = input.unicodeScalars.contains { nonEnglishUmDiacritics.contains($0) }
         var text = input
         for match in matches.reversed() {
             guard let range = Range(match.range, in: text) else { continue }
@@ -336,9 +337,26 @@ enum Formatter {
                 let prevWord = before.split(whereSeparator: { !$0.isLetter && $0 != "'" }).last.map { $0.lowercased() } ?? ""
                 if nonEnglishUmPredecessors.contains(prevWord) { continue }
             }
+            // "move the, um. Button to the left": the end of a sentence would go with the filler.
+            if matched.utf8.last == UInt8(ascii: "."), let mended = mendingSentence(in: text, without: range) {
+                text = mended
+                continue
+            }
             text.replaceSubrange(range, with: "")
         }
         return text
+    }
+
+    /// `text` without `filler`, which ends in a period, when the words around it have to change for it.
+    private static func mendingSentence(in text: String, without filler: Range<String.Index>) -> String? {
+        guard let word = text[..<filler.lowerBound].split(whereSeparator: \.isWhitespace).last,
+            !text[word.endIndex..<filler.lowerBound].contains(where: \.isNewline) else { return nil }
+        let rest = text[filler.upperBound...]
+        let gap = rest.prefix(while: \.isWhitespace)
+        let following = rest.prefix(120).split(whereSeparator: \.isWhitespace).map(String.init)
+        guard let next = following.first, !gap.contains(where: \.isNewline) else { return nil }
+        let mended = DisfluencyCleaner.mendingSeam(before: String(word), dropped: ["."], after: following)
+        return text[..<word.startIndex] + mended.before + " " + mended.after + rest.dropFirst(gap.count + next.count)
     }
 
     private static let stutters = regex(
@@ -3169,6 +3187,12 @@ enum Formatter {
         "new", "old", "good", "great", "better", "best", "bad", "worse", "first", "last", "next", "same", "other",
         "should", "would", "could", "can", "will", "might", "must", "have", "has", "had", "do", "does", "did", "is", "are", "was", "were", "be", "been", "being",
     ]
+
+    /// Whether the first word of `text` is written with a capital even where no sentence starts.
+    static func keepsCapitalMidSentence(_ text: String) -> Bool {
+        let word = leadingWordToken(in: text)
+        return !word.isEmpty && shouldKeepLeadingCapital(word, in: text, screen: nil)
+    }
 
     private static func shouldKeepLeadingCapital(
         _ word: String,

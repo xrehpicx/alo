@@ -129,13 +129,26 @@ final class AuditP0P1FixesTests: XCTestCase {
         let t0 = CFAbsoluteTimeGetCurrent()
         let resolution = await polisher.resolveFinalWithDeadline(key: key, context: ctx, screen: nil)
         let elapsedMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000
-        XCTAssertLessThan(elapsedMs, 350, "slow polish must never block key-up delivery")
+        XCTAssertLessThan(elapsedMs, 550, "slow polish must never block key-up delivery")
         guard case .deadlineFallback(let fallback) = resolution else {
             return XCTFail("expected deadline fallback, got \(resolution)")
         }
         XCTAssertEqual(fallback.output.text, "polished text", "deterministic formatting ships now")
         try? await Task.sleep(nanoseconds: 30_000_000)
         XCTAssertNil(polisher.cachedResult(for: key))
+    }
+
+    /// Key-up waits for a polish now, so the lock is asked again after the wait and before delivery.
+    func testTheLockIsAskedAgainAfterThePolishWait() throws {
+        let source = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("Sources/yap-helper/App.swift")
+        let app = try String(contentsOf: source, encoding: .utf8)
+        let wait = try XCTUnwrap(app.range(of: "await polisher.resolveFinalWithDeadline("))
+        let check = try XCTUnwrap(app.range(
+            of: "if reusable != nil, let id = capturedStreamTakeID, !self.mayDeliverPauseRead(take: id) {",
+            range: wait.upperBound..<app.endIndex))
+        let delivery = try XCTUnwrap(app.range(of: "self.deliver(\n", range: wait.upperBound..<app.endIndex))
+        XCTAssertLessThan(check.lowerBound, delivery.lowerBound)
     }
 
     func testFastPolishWithinDeadlineIsDeliveredDirectly() async {

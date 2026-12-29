@@ -223,14 +223,19 @@ final class DisfluencyCleaner: @unchecked Sendable {
                 while w.last == "," { w.removeLast() }
                 if !w.isEmpty { kept.append(KeptToken(text: w, pred: p, origIndex: i)) }
             case 3:
-                if let first = rawWord.first {
-                    kept.append(KeptToken(text: first.uppercased() + rawWord.dropFirst(), pred: p, origIndex: i))
-                }
+                kept.append(KeptToken(text: Self.capitalizingOpening(rawWord), pred: p, origIndex: i))
             default:
                 kept.append(KeptToken(text: rawWord, pred: p, origIndex: i))
             }
         }
         guard !kept.isEmpty else { return line }
+        for i in kept.indices.dropFirst() where kept[i].origIndex > kept[i - 1].origIndex + 1 {
+            let mended = Self.mendingSeam(
+                before: kept[i - 1].text, dropped: words[(kept[i - 1].origIndex + 1)..<kept[i].origIndex],
+                after: kept[i...].prefix(8).map(\.text))
+            kept[i - 1].text = mended.before
+            kept[i].text = mended.after
+        }
 
         // 2) If running the joint model, apply safe adjacent compound merges, balanced quotes,
         //    missing periods, and global DP paragraph segmentation.
@@ -772,7 +777,7 @@ final class DisfluencyCleaner: @unchecked Sendable {
             let pred = kept[i].pred
 
             if capitalizeNext {
-                token = capitalizeFirstLetter(token)
+                token = Self.capitalizingOpening(token)
                 capitalizeNext = false
             }
 
@@ -820,15 +825,34 @@ final class DisfluencyCleaner: @unchecked Sendable {
         return out
     }
 
-    private func capitalizeFirstLetter(_ token: String) -> String {
-        let chars = Array(token)
-        for idx in chars.indices {
-            if chars[idx].isLetter {
-                let upper = String(chars[idx]).uppercased()
-                return String(chars[..<idx]) + upper + String(chars[(idx + 1)...])
-            }
-        }
-        return token
+    /// `token` as it opens a sentence. "iPhone", "package.json" and "3pm" open one as they are.
+    static func capitalizingOpening(_ token: String) -> String {
+        guard let index = token.firstIndex(where: { !"\"'“‘([".contains($0) }), token[index].isLowercase,
+            !token.dropFirst().contains(where: \.isUppercase), !Formatter.isLiteralToken(token)
+        else { return token }
+        return token[..<index] + token[index].uppercased() + token[token.index(after: index)...]
+    }
+
+    /// Closes the gap that deleted words leave between two kept ones. When the end of a sentence went
+    /// with them ("we can go, um. The store is open"), the capital after it was left standing in the
+    /// middle of a sentence. The word before takes over the mark, unless it cannot end a sentence
+    /// ("go to the, um. Store"): then there was no end there, and the capital goes.
+    /// - Parameter after: the kept words that follow, the first of which is returned.
+    static func mendingSeam(
+        before: String, dropped: ArraySlice<String>, after: [String]
+    ) -> (before: String, after: String) {
+        guard let next = after.first else { return (before, "") }
+        let mark = dropped.lazy.reversed().compactMap { word -> Character? in
+            word.trimmingCharacters(in: CharacterSet(charactersIn: "\"')]”’")).last.flatMap { ".!?".contains($0) ? $0 : nil }
+        }.first
+        guard let mark, let last = before.last, last.isLetter || last.isNumber || ",;:".contains(last),
+            next.first?.isUppercase == true
+        else { return (before, next) }
+        var bare = before
+        while let end = bare.last, ",;:".contains(end) { bare.removeLast() }
+        guard nonTerminalWords.contains(bare.lowercased()) else { return (bare + String(mark), next) }
+        guard !Formatter.keepsCapitalMidSentence(after.joined(separator: " ")) else { return (bare, next) }
+        return (bare, next.prefix(1).lowercased() + next.dropFirst())
     }
 
     private func predictChunk(_ words: [String], model: MLModel) -> ([WordPrediction], Int) {

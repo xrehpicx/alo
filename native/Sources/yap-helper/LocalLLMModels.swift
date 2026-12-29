@@ -32,6 +32,14 @@ enum LocalLLMModelChoice: String, Codable, CaseIterable, Identifiable, Sendable 
         .qwen3_30b_a3b, .gemma4_e4b, .qwen3_8b, .lfm25_8b_moe, .qwen3_4b, .gemma4_e2b, .qwen35_08b,
     ]
 
+    /// What `.auto` picks from the cached MLX models while Dictation Polish is on. A polish has a
+    /// fraction of a second at key-up, and its engine has to still be in memory for the next take
+    /// (`SpeechRewriter.mlxIdleTimeoutSeconds`), so the models that stay longest come first, best
+    /// of them in front. The heavier ones follow smallest first, for a Mac that has nothing else.
+    static let dictationOrder: [LocalLLMModelChoice] = [
+        .gemma4_e2b, .qwen3_4b, .qwen35_08b, .gemma4_e4b, .lfm25_8b_moe, .qwen3_8b, .qwen3_30b_a3b,
+    ]
+
     /// Below this, Auto picks Qwen 3.5 0.8B; at or above it, Gemma 4 E2B.
     static let gemmaTierThresholdBytes: UInt64 = 16 * 1024 * 1024 * 1024
 
@@ -75,7 +83,7 @@ enum LocalLLMModelChoice: String, Codable, CaseIterable, Identifiable, Sendable 
 
     var summary: String {
         switch self {
-        case .auto: return "Picks the best local model for this Mac's memory (or the strongest downloaded MLX model)."
+        case .auto: return "Picks a local model for this Mac: a quick one while Dictation Polish is on, otherwise the strongest downloaded."
         case .qwen35_08b: return "Smallest and quickest. Good for 8 GB Macs. ~170–250 ms rewrites."
         case .qwen3_4b: return "Sharpest action items and structured extraction on 16 GB+ Macs. ~205 ms."
         case .gemma4_e2b: return "Best all-round balance for 16 GB Macs. ~260 ms rewrites, ~60 ms titles."
@@ -172,12 +180,15 @@ enum LocalLLMPaths {
         }
     }
 
-    /// Strongest MLX model already cached on disk that comfortably fits `physicalMemory`.
+    /// The MLX model to run out of those already cached on disk that comfortably fit `physicalMemory`:
+    /// the strongest, or with `forDictation` the one that answers a key-up best.
     static func bestCachedMLX(
         fitting physicalMemory: UInt64 = ProcessInfo.processInfo.physicalMemory,
+        forDictation: Bool = false,
         isCached check: (LocalLLMModelChoice) -> Bool = { LocalLLMPaths.isCached($0) }
     ) -> LocalLLMModelChoice? {
-        LocalLLMModelChoice.qualityOrder.first { $0.fits(physicalMemory: physicalMemory) && check($0) }
+        let order = forDictation ? LocalLLMModelChoice.dictationOrder : LocalLLMModelChoice.qualityOrder
+        return order.first { $0.fits(physicalMemory: physicalMemory) && check($0) }
     }
 
     /// Bytes on disk for a cached model, or nil when not downloaded.

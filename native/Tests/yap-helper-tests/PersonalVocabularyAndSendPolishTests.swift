@@ -247,8 +247,25 @@ final class PersonalVocabularyAndSendPolishTests: XCTestCase {
     // MARK: - 3. "send message" Polish Deadline Wait & Late-Polish Skip
 
     func testPolishKeyUpDeadlineMsMatchesSendState() {
-        XCTAssertEqual(SpeculativePolisher.polishKeyUpDeadlineMs(willPressReturn: true), 300)
-        XCTAssertEqual(SpeculativePolisher.polishKeyUpDeadlineMs(willPressReturn: false), 30)
+        XCTAssertEqual(SpeculativePolisher.polishKeyUpDeadlineMs(willPressReturn: true), 400)
+        XCTAssertEqual(SpeculativePolisher.polishKeyUpDeadlineMs(willPressReturn: false), 250)
+    }
+
+    func testPolishWaitShrinksWithTheTimeAlreadySpentSinceKeyUp() {
+        func wait(_ sends: Bool, _ elapsed: Int) -> Int {
+            SpeculativePolisher.polishKeyUpDeadlineMs(willPressReturn: sends, sinceKeyUpMs: elapsed)
+        }
+        // Tail and recognizer took their usual time: the whole budget is there.
+        XCTAssertEqual(wait(false, 120), 250)
+        // A slow recognizer eats into it, and it never goes on past half a second.
+        XCTAssertEqual(wait(false, 350), 150)
+        XCTAssertEqual(wait(false, 5_000), 30, "one that is ready is still picked up")
+        XCTAssertEqual(wait(true, 200), 400)
+        XCTAssertEqual(wait(true, 5_000), 300, "a sent message waits at least as long as it always did")
+        XCTAssertEqual(wait(false, -10), 250)
+        for elapsed in stride(from: 0, through: 470, by: 10) {
+            XCTAssertLessThanOrEqual(elapsed + wait(false, elapsed), 500)
+        }
     }
 
     func testWillPressReturnBeforePolishDetectsVoiceCommandsAndAutoSend() {
@@ -279,39 +296,32 @@ final class PersonalVocabularyAndSendPolishTests: XCTestCase {
             format: true, voiceCommands: rules, autoSendsReturn: true, suppressPostActions: true))
     }
 
-    func testSendDeadlineWaitsForInFlightPolishWhileNormalDeadlineStaysSnappy() async {
-        let polisher = SpeculativePolisher { work in
-            if work.localPolish {
-                try? await Task.sleep(nanoseconds: 90_000_000) // 90 ms (misses 30 ms, beats 300 ms)
-                return Dictation.Output(text: "Hey, can you check this? Send message")
-            }
-            return Dictation.Output(text: "hey can you check this send message")
-        }
+    func testBothDeadlinesWaitForInFlightPolishAndNeitherWaitsForASlowOne() async {
+        let polished = "Hey, can you check this? Send message"
+        let formatted = "hey can you check this send message"
         let ctx = TakePolishContext(
             take: 1, format: true, localPolish: true, enableITN: false,
             bundleIdentifier: nil, inlineCode: false, learned: .empty,
             voiceCommands: VoiceCommandRule.defaults)
 
-        // Normal non-send take: 30 ms deadline -> final formatted fallback.
-        await polisher.beginTake(101)
-        let normalKey = PolishRequestKey(takeID: 101, raw: "hey can you check this", context: ctx, screenVersion: 0)
-        let normalRes = await polisher.resolveFinalWithDeadline(
-            key: normalKey, context: ctx, screen: nil,
-            deadlineMs: SpeculativePolisher.polishKeyUpDeadlineMs(willPressReturn: false))
-        guard case .deadlineFallback = normalRes else {
-            return XCTFail("expected deadline fallback for 30 ms normal deadline, got \(normalRes)")
+        for (takeID, delayMs, sends, lands) in [
+            // 90 ms is a clause Gemma 4 E2B changes a word in. The old 30 ms dropped it.
+            (UInt64(101), UInt64(90), false, true), (102, 90, true, true),
+            (103, 3_000, false, false), (104, 3_000, true, false),
+        ] {
+            let polisher = SpeculativePolisher { work in
+                guard work.localPolish else { return Dictation.Output(text: formatted) }
+                try? await Task.sleep(nanoseconds: delayMs * 1_000_000)
+                return Dictation.Output(text: polished)
+            }
+            await polisher.beginTake(takeID)
+            let key = PolishRequestKey(takeID: takeID, raw: formatted, context: ctx, screenVersion: 0)
+            let started = Date()
+            let resolution = await polisher.resolveFinalWithDeadline(
+                key: key, context: ctx, screen: nil,
+                deadlineMs: SpeculativePolisher.polishKeyUpDeadlineMs(willPressReturn: sends))
+            XCTAssertLessThan(Date().timeIntervalSince(started), 2, "a slow polish never holds up the text")
+            XCTAssertEqual(resolution.deliveredEntry.output.text, lands ? polished : formatted, "take \(takeID)")
         }
-        XCTAssertEqual(normalRes.deliveredEntry.output.text, "hey can you check this send message")
-
-        // Send-message take: 300 ms deadline -> waits 90 ms and delivers polished text BEFORE Return!
-        await polisher.beginTake(102)
-        let sendKey = PolishRequestKey(takeID: 102, raw: "hey can you check this send message", context: ctx, screenVersion: 0)
-        let sendRes = await polisher.resolveFinalWithDeadline(
-            key: sendKey, context: ctx, screen: nil,
-            deadlineMs: SpeculativePolisher.polishKeyUpDeadlineMs(willPressReturn: true))
-        guard case .ready(let polishedEntry) = sendRes else {
-            return XCTFail("expected polished entry within 300 ms send deadline, got \(sendRes)")
-        }
-        XCTAssertEqual(polishedEntry.output.text, "Hey, can you check this? Send message")
     }
 }

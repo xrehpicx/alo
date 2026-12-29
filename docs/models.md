@@ -53,6 +53,7 @@ None of them cover Hindi, Chinese, Japanese or Korean. Parakeet models are licen
 Makima, dictation polish, Read Aloud rewording, and meeting summaries run strictly **on-device**:
 
 - **Allowed models:** Apple Foundation Models (on-device iPhone/Mac) and local open-weight models on your paired Mac (`Qwen 3.5 0.8B`, `Gemma 4 E2B`, or `LFM 2.5 8B-A1B` via `yap-mlx`, with `LFM 2.5 1.2B` GGUF fallback).
+- **What Auto runs:** one engine serves every feature. While Dictation Polish is on, Auto prefers `Gemma 4 E2B` over heavier downloaded models, because it answers quickly enough for key-up and stays in memory longer between takes. With polish off, Auto runs the strongest downloaded model that fits. A model you pick yourself is always used.
 - **Never external cloud LLMs:** alo does not call external LLM APIs and will not add cloud or BYOK escalation toggles.
 
 ### Images and audio

@@ -12,6 +12,9 @@ enum ClauseSplitter {
         let separator: String
         /// False for list items: the formatter laid them out, and a model would renumber them.
         let polishable: Bool
+        /// Set when a few closing words were taken along with the clause before them: that clause,
+        /// without them. It may be polished already, and then only the closing words are new.
+        var opening: String?
     }
 
     /// Sentences shorter than this are never divided at a comma.
@@ -42,9 +45,10 @@ enum ClauseSplitter {
             if listLine.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)) != nil {
                 clauses.append(Clause(text: line, separator: gap, polishable: false))
             } else {
-                var pieces = sentences(in: line).flatMap(divideAtCommas)
+                var pieces = joiningShort(sentences(in: line).flatMap(divideAtCommas))
                 if let last = pieces.popLast() {
-                    pieces.append(Clause(text: last.text, separator: last.separator + gap, polishable: last.polishable))
+                    pieces.append(Clause(
+                        text: last.text, separator: last.separator + gap, polishable: last.polishable, opening: last.opening))
                 } else if !gap.isEmpty {
                     pieces.append(Clause(text: "", separator: gap, polishable: false))
                 }
@@ -109,25 +113,99 @@ enum ClauseSplitter {
         return out
     }
 
+    /// "Sounds good. Let's do it. I will send the deck tonight." A piece with too few words for a
+    /// polish is never one by itself: it goes with what follows it on the line, and the last one
+    /// with what it follows. Going by what follows first keeps every clause but the last the same
+    /// while the speaker goes on, so what is settled stays settled.
+    private static func joiningShort(_ pieces: [Clause]) -> [Clause] {
+        var out: [Clause] = []
+        var short: Clause?
+        for piece in pieces {
+            let joined = short.map {
+                Clause(text: $0.text + $0.separator + piece.text, separator: piece.separator, polishable: true)
+            } ?? piece
+            if DictationRewriter.wordCount(joined.text) >= DictationRewriter.minimumPolishWords {
+                out.append(joined)
+                short = nil
+            } else {
+                short = joined
+            }
+        }
+        if let short {
+            if let last = out.popLast() {
+                out.append(Clause(
+                    text: last.text + last.separator + short.text, separator: short.separator, polishable: true,
+                    opening: last.text))
+            } else {
+                out.append(short)
+            }
+        }
+        return out
+    }
+
     private static func wordCount<S: StringProtocol>(_ text: S) -> Int {
         text.split(whereSeparator: \.isWhitespace).count
     }
 
     /// Fits a polished clause back where it came from. A model handed half a sentence writes a
     /// whole one, with a capital and a full stop that do not belong in the middle.
-    static func restoringEdges(of source: String, in polished: String) -> String {
+    ///
+    /// `closers` are the marks it may end on although `source` has none, which is for the end of
+    /// the take: nothing follows there that a mark could cut off.
+    static func restoringEdges(of source: String, in polished: String, closers: String = "") -> String {
         var out = polished.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let last = source.last, !out.isEmpty else { return source }
+        if let end = out.last, closers.contains(end), last.isLetter || last.isNumber, mayClose(source) {
+            return matchingOpening(of: source, in: out)
+        }
         if !".!?\"')]”’`".contains(last) {
-            while let end = out.last, ".!?,;:".contains(end) { out.removeLast() }
-            if ",;:".contains(last) { out.append(last) }
+            while let end = out.last, ".!?,;:".contains(end), !(end == "." && endsInAbbreviation(out)) { out.removeLast() }
+            if ",;:".contains(last), out.last != last { out.append(last) }
+        } else if ".!?".contains(last), let end = out.last, end.isLetter || end.isNumber {
+            // What follows is another sentence, and needs to see this one end.
+            out.append(last)
         }
-        if let first = source.first, first.isLowercase, let opened = out.first, opened.isUppercase,
-           opened.lowercased() == String(first)
-        {
-            out = String(first) + out.dropFirst()
+        return out.isEmpty ? source : matchingOpening(of: source, in: out)
+    }
+
+    /// A command, a path or a file name is typed as it is, and an unfinished phrase stays open.
+    private static func mayClose(_ source: String) -> Bool {
+        let last = sentences(in: source).last?.text ?? source
+        return !Formatter.endsOpen(source) && !Formatter.looksLikeCommand(last)
+            && !(source.split(whereSeparator: \.isWhitespace).last.map { Formatter.isLiteralToken($0) } ?? false)
+    }
+
+    private static func endsInAbbreviation(_ text: String) -> Bool {
+        text.split(whereSeparator: \.isWhitespace).last.map { abbreviations.contains($0.lowercased()) } ?? false
+    }
+
+    /// `polished` with the capital its place in the sentence asks for, which is how `source` opens.
+    /// The first word need not be the same one: a polish drops an opening "so" or "but um". A name
+    /// keeps its capital in the middle of a sentence, and `npm` and `iPhone` never get one.
+    static func matchingOpening(of source: String, in polished: String) -> String {
+        guard let wanted = source.first, let has = polished.first else { return polished }
+        if wanted.isLowercase, has.isUppercase {
+            // Typed in lowercase on purpose: "npm install", "iPhone".
+            if !isTypedLowercase(source) {
+                let word = openingWord(of: polished)
+                let spoken = source.split(whereSeparator: \.isWhitespace).map { $0.trimmingCharacters(in: .punctuationCharacters) }
+                if spoken.contains(word) || Formatter.keepsCapitalMidSentence(polished) { return polished }
+            }
+            return has.lowercased() + polished.dropFirst()
         }
-        return out.isEmpty ? source : out
+        if wanted.isUppercase, has.isLowercase, !isTypedLowercase(polished) {
+            return has.uppercased() + polished.dropFirst()
+        }
+        return polished
+    }
+
+    private static func isTypedLowercase(_ text: String) -> Bool {
+        let word = openingWord(of: text)
+        return word.dropFirst().contains(where: \.isUppercase) || Formatter.isLiteralToken(word) || Formatter.opensCommand(text[...])
+    }
+
+    private static func openingWord(of text: String) -> String {
+        text.prefix(while: { !$0.isWhitespace }).trimmingCharacters(in: .punctuationCharacters)
     }
 }
 

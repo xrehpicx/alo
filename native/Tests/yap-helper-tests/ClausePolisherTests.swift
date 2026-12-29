@@ -45,9 +45,135 @@ final class ClausePolisherTests: XCTestCase {
 
     func testSplitKeepsFileNamesAbbreviationsAndListsWhole() {
         XCTAssertEqual(
-            ClauseSplitter.split("Open Transcriber.swift. Use e.g. The old one.").map(\.text),
-            ["Open Transcriber.swift.", "Use e.g. The old one."])
+            ClauseSplitter.split("Open the old Transcriber.swift. Use e.g. The last one we had.").map(\.text),
+            ["Open the old Transcriber.swift.", "Use e.g. The last one we had."])
         XCTAssertEqual(ClauseSplitter.split("1. First thing.\n2. Second thing.").map(\.polishable), [false, false])
+    }
+
+    // MARK: - Short pieces
+
+    private func pieces(_ text: String) -> [String] { ClauseSplitter.split(text).map(\.text) }
+
+    func testAShortSentenceGoesWithTheOneAfterIt() {
+        XCTAssertEqual(
+            pieces("Yeah, sounds good. Let's do it. I will send the deck tonight."),
+            ["Yeah, sounds good. Let's do it.", "I will send the deck tonight."])
+        XCTAssertEqual(pieces("Ship it. Then test it, please."), ["Ship it. Then test it, please."])
+        XCTAssertEqual(
+            pieces("Okay. We are going to leave at five tomorrow."), ["Okay. We are going to leave at five tomorrow."])
+    }
+
+    func testAShortEndGoesWithTheClauseBeforeIt() {
+        let clauses = ClauseSplitter.split("I looked at the numbers. They look fine.")
+        XCTAssertEqual(clauses.map(\.text), ["I looked at the numbers. They look fine."])
+        XCTAssertEqual(clauses[0].opening, "I looked at the numbers.")
+        XCTAssertEqual(
+            pieces("If the build fails on the first machine, then restart the runner and try it again. Thanks."),
+            ["If the build fails on the first machine,", "then restart the runner and try it again. Thanks."])
+    }
+
+    func testShortPiecesNeverCrossALineOrAList() {
+        XCTAssertEqual(
+            pieces("Thanks.\n\nI will send the deck tonight.\n1. One.\n2. Two.\nDone."),
+            ["Thanks.", "I will send the deck tonight.", "1. One.", "2. Two.", "Done."])
+        XCTAssertEqual(pieces("On my way."), ["On my way."])
+    }
+
+    func testGoingOnChangesNoClauseButTheLast() {
+        let sentences = [
+            "I looked at the numbers.", "They look fine.", "Ship it.", "Sam wants to see it first though.", "Okay.",
+            "Then we can go over it on Friday,", "but not in the morning because I am out.", "Thanks.",
+        ]
+        var before: [String] = []
+        for count in 1...sentences.count {
+            let now = pieces(sentences.prefix(count).joined(separator: " "))
+            XCTAssertEqual(Array(now.prefix(max(0, before.count - 1))), Array(before.dropLast()), "after \(count)")
+            before = now
+        }
+        for piece in before { XCTAssertGreaterThanOrEqual(DictationRewriter.wordCount(piece), 5, piece) }
+    }
+
+    func testAShortEndIsReadWithASettledClauseThatStaysAsItIs() async {
+        let polisher = ClausePolisher()
+        await polisher.beginTake(1)
+        let first = await polisher.polish("Fix teh parser in main.", takeID: 1, scope: 0, priority: nil) { _ in "Fix the parser in main." }
+        XCTAssertEqual(first, "Fix the parser in main.")
+        // The end is shown with what settled, and only the end is new.
+        let kept = await polisher.polish("Fix teh parser in main. Than ship it.", takeID: 1, scope: 0, priority: nil) { request in
+            XCTAssertEqual(request.text, "Fix the parser in main. Than ship it.")
+            return "Fix the parser in main. Then ship it."
+        }
+        XCTAssertEqual(kept, "Fix the parser in main. Then ship it.")
+
+        // An answer that rewrites the settled part is not used for it.
+        await polisher.beginTake(2)
+        _ = await polisher.polish("Fix teh parser in main.", takeID: 2, scope: 0, priority: nil) { _ in "Fix the parser in main." }
+        let restyled = await polisher.polish("Fix teh parser in main. Ship it.", takeID: 2, scope: 0, priority: nil) { _ in
+            "Repair the parser in main, then ship it."
+        }
+        XCTAssertEqual(restyled, "Fix the parser in main. Ship it.")
+    }
+
+    func testADeadlineKeepsWhatSettledBeforeAShortEnd() async {
+        let polisher = ClausePolisher()
+        await polisher.beginTake(1)
+        _ = await polisher.polish("Fix teh parser in main.", takeID: 1, scope: 0, priority: nil) { _ in "Fix the parser in main." }
+        let text = await polisher.settled("Fix teh parser in main. Ship it.", takeID: 1, scope: 0)
+        XCTAssertEqual(text, "Fix the parser in main. Ship it.")
+    }
+
+    // MARK: - Edges
+
+    func testAPolishThatDropsAnOpeningWordStaysInTheMiddle() {
+        // "The" opened no sentence here, whatever the model thought.
+        XCTAssertEqual(
+            ClauseSplitter.restoringEdges(of: "but, um, the tests are still failing.", in: "The tests are still failing."),
+            "the tests are still failing.")
+        // Names and "I" keep the capital they always have.
+        XCTAssertEqual(
+            ClauseSplitter.restoringEdges(of: "because I think we are done.", in: "I think we are done."), "I think we are done.")
+        XCTAssertEqual(
+            ClauseSplitter.restoringEdges(of: "because, um, Priya is out today.", in: "Priya is out today."), "Priya is out today.")
+        XCTAssertEqual(
+            ClauseSplitter.restoringEdges(of: "and monday works for me.", in: "Monday works for me."), "Monday works for me.")
+    }
+
+    func testAPolishThatDropsAnOpeningWordStillOpensItsSentence() {
+        XCTAssertEqual(
+            ClauseSplitter.restoringEdges(of: "So the tests are failing.", in: "the tests are failing."), "The tests are failing.")
+        for typed in ["iPhone sales are up again.", "package.json is still wrong.", "npm install fails on this Mac."] {
+            XCTAssertEqual(ClauseSplitter.matchingOpening(of: "So " + typed, in: typed), typed)
+        }
+        XCTAssertEqual(
+            ClauseSplitter.matchingOpening(of: "git push origin main", in: "Git push origin main"), "git push origin main")
+    }
+
+    func testTheEndOfASentenceIsNeitherLostNorDoubled() {
+        XCTAssertEqual(ClauseSplitter.restoringEdges(of: "Ship it today please.", in: "Ship it today please"), "Ship it today please.")
+        XCTAssertEqual(
+            ClauseSplitter.restoringEdges(of: "If we meet at 3 p.m.,", in: "If we meet at 3 p.m.,"), "If we meet at 3 p.m.,")
+    }
+
+    /// The formatter leaves a take open when it cannot tell a question from a statement. The
+    /// polish can, and its mark used to be taken off again.
+    func testThePolishMayCloseTheTakeButNothingInsideIt() async {
+        let open = "did you get a chance to look or do we wait"
+        let closed = "did you get a chance to look or do we wait?"
+        XCTAssertEqual(ClauseSplitter.restoringEdges(of: open, in: closed, closers: ".!?"), closed)
+        XCTAssertEqual(ClauseSplitter.restoringEdges(of: open, in: closed), open)
+        for typed in ["git push origin main", "have a look at package.json", "we should ship it because"] {
+            XCTAssertEqual(ClauseSplitter.restoringEdges(of: typed, in: typed + ".", closers: ".!?"), typed)
+        }
+        let polisher = ClausePolisher()
+        await polisher.beginTake(1)
+        let last = await polisher.polish(open, takeID: 1, scope: 0, priority: nil) { _ in closed }
+        XCTAssertEqual(last, closed)
+        // The same words with more after them on a new line: no longer the end.
+        let going = await polisher.settled(open + "\nthanks", takeID: 1, scope: 0)
+        XCTAssertEqual(going, open + "\nthanks")
+        // In front of "send message" a take gets the "?" it needs, and no period.
+        let sent = await polisher.settled(open, takeID: 1, scope: 0, closers: "?")
+        XCTAssertEqual(sent, closed)
     }
 
     func testAPolishedClauseFitsBackIntoItsSentence() {
@@ -71,31 +197,31 @@ final class ClausePolisherTests: XCTestCase {
     func testNewSpeechNeverRepolishesOrChangesASettledClause() async {
         let (engine, polisher) = (Engine(), ClausePolisher())
         await polisher.beginTake(1)
-        let first = await polisher.polish("Fix teh parser.", takeID: 1, scope: 0, priority: nil) { await engine.answer($0.text) }
-        XCTAssertEqual(first, "Fix the parser.")
+        let first = await polisher.polish("Fix teh parser in main.", takeID: 1, scope: 0, priority: nil) { await engine.answer($0.text) }
+        XCTAssertEqual(first, "Fix the parser in main.")
         // An engine that has changed its style must not be able to touch what is settled.
-        let second = await polisher.polish("Fix teh parser. Then run teh tests.", takeID: 1, scope: 0, priority: nil) { request in
+        let second = await polisher.polish("Fix teh parser in main. Then run teh tests again.", takeID: 1, scope: 0, priority: nil) { request in
             _ = await engine.answer(request.text)
             return request.text.uppercased()
         }
-        XCTAssertEqual(second, "Fix the parser. THEN RUN TEH TESTS.")
+        XCTAssertEqual(second, "Fix the parser in main. THEN RUN TEH TESTS AGAIN.")
         let asked = await engine.asked
-        XCTAssertEqual(asked, ["Fix teh parser.", "Then run teh tests."])
+        XCTAssertEqual(asked, ["Fix teh parser in main.", "Then run teh tests again."])
     }
 
     func testAFinishedClauseGoesOnWhileTheSpeakerDoes() async {
         let (engine, polisher) = (Engine(), ClausePolisher())
         await polisher.beginTake(1)
-        await engine.hold("Fix teh parser.")
-        let stale = Task { await polisher.polish("Fix teh parser.", takeID: 1, scope: 0, priority: nil) { await engine.answer($0.text) } }
-        await waitUntil { await engine.count("Fix teh parser.") == 1 }
+        await engine.hold("Fix teh parser in main.")
+        let stale = Task { await polisher.polish("Fix teh parser in main.", takeID: 1, scope: 0, priority: nil) { await engine.answer($0.text) } }
+        await waitUntil { await engine.count("Fix teh parser in main.") == 1 }
         stale.cancel()
         await polisher.releaseUnfinished()
-        await engine.release("Fix teh parser.")
+        await engine.release("Fix teh parser in main.")
         await waitUntil { await polisher.lockedCount == 1 }
-        let text = await polisher.polish("Fix teh parser. Ship teh app.", takeID: 1, scope: 0, priority: nil) { await engine.answer($0.text) }
-        XCTAssertEqual(text, "Fix the parser. Ship the app.")
-        let count = await engine.count("Fix teh parser.")
+        let text = await polisher.polish("Fix teh parser in main. Ship teh app right now.", takeID: 1, scope: 0, priority: nil) { await engine.answer($0.text) }
+        XCTAssertEqual(text, "Fix the parser in main. Ship the app right now.")
+        let count = await engine.count("Fix teh parser in main.")
         XCTAssertEqual(count, 1, "the thought was held, not done again")
     }
 
@@ -115,10 +241,10 @@ final class ClausePolisherTests: XCTestCase {
     func testNoAnswerIsNotLocked() async {
         let polisher = ClausePolisher()
         await polisher.beginTake(1)
-        let first = await polisher.polish("Fix teh parser.", takeID: 1, scope: 0, priority: nil) { _ in nil }
-        XCTAssertEqual(first, "Fix teh parser.")
-        let second = await polisher.polish("Fix teh parser.", takeID: 1, scope: 0, priority: nil) { _ in "Fix the parser." }
-        XCTAssertEqual(second, "Fix the parser.")
+        let first = await polisher.polish("Fix teh parser in main.", takeID: 1, scope: 0, priority: nil) { _ in nil }
+        XCTAssertEqual(first, "Fix teh parser in main.")
+        let second = await polisher.polish("Fix teh parser in main.", takeID: 1, scope: 0, priority: nil) { _ in "Fix the parser in main." }
+        XCTAssertEqual(second, "Fix the parser in main.")
     }
 
     // MARK: - Key-up
@@ -135,17 +261,17 @@ final class ClausePolisherTests: XCTestCase {
             finalizer: { Dictation.Output(text: $0.raw) }, clauseFinalizer: { _, _, request in await engine.answer(request.text) })
         await polisher.beginTake(5)
         let ctx = context()
-        let paused = PolishRequestKey(takeID: 5, raw: "Fix teh parser.", context: ctx, screenVersion: 0)
+        let paused = PolishRequestKey(takeID: 5, raw: "Fix teh parser in main.", context: ctx, screenVersion: 0)
         _ = await polisher.resolveFinal(key: paused, context: ctx, screen: nil)
         await polisher.speechResumed()
 
-        await engine.hold("Ship teh app.")
-        let final = PolishRequestKey(takeID: 5, raw: "Fix teh parser. Ship teh app.", context: ctx, screenVersion: 0)
+        await engine.hold("Ship teh app right now.")
+        let final = PolishRequestKey(takeID: 5, raw: "Fix teh parser in main. Ship teh app right now.", context: ctx, screenVersion: 0)
         let resolution = await polisher.resolveFinalWithDeadline(key: final, context: ctx, screen: nil)
-        await engine.release("Ship teh app.")
+        await engine.release("Ship teh app right now.")
         guard case .deadlineFallback(let entry) = resolution else { return XCTFail("expected a miss") }
-        XCTAssertEqual(entry.output.text, "Fix the parser. Ship teh app.")
-        XCTAssertEqual(entry.output.trace.rawBeforePolish, "Fix teh parser. Ship teh app.")
+        XCTAssertEqual(entry.output.text, "Fix the parser in main. Ship teh app right now.")
+        XCTAssertEqual(entry.output.trace.rawBeforePolish, "Fix teh parser in main. Ship teh app right now.")
         XCTAssertTrue(entry.output.trace.polishChanged)
     }
 
@@ -156,15 +282,15 @@ final class ClausePolisherTests: XCTestCase {
         await polisher.beginTake(6)
         let ctx = context()
         _ = await polisher.resolveFinal(
-            key: PolishRequestKey(takeID: 6, raw: "Fix teh parser.", context: ctx, screenVersion: 0), context: ctx, screen: nil)
+            key: PolishRequestKey(takeID: 6, raw: "Fix teh parser in main.", context: ctx, screenVersion: 0), context: ctx, screen: nil)
         // The deadline is generous because this checks what is asked for, not how fast this Mac is today.
         let resolution = await polisher.resolveFinalWithDeadline(
-            key: PolishRequestKey(takeID: 6, raw: "Fix teh parser. Ship teh app.", context: ctx, screenVersion: 0),
+            key: PolishRequestKey(takeID: 6, raw: "Fix teh parser in main. Ship teh app right now.", context: ctx, screenVersion: 0),
             context: ctx, screen: nil, deadlineMs: 20_000)
         guard case .ready(let entry) = resolution else { return XCTFail("expected ready") }
-        XCTAssertEqual(entry.output.text, "Fix the parser. Ship the app.")
+        XCTAssertEqual(entry.output.text, "Fix the parser in main. Ship the app right now.")
         let asked = await engine.asked
-        XCTAssertEqual(asked, ["Fix teh parser.", "Ship teh app."])
+        XCTAssertEqual(asked, ["Fix teh parser in main.", "Ship teh app right now."])
     }
 
     func testATrailingVoiceCommandNeverReachesTheModel() {

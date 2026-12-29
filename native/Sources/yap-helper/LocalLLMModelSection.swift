@@ -45,7 +45,7 @@ struct LocalLLMModelSection: View {
         } header: {
             Text("Local Language Model")
         } footer: {
-            Text("Powers Makima chat, Read Aloud, Dictation Polish, and meeting summaries, all locally on this Mac. In Auto mode, alo uses the strongest downloaded MLX model that fits your Mac's memory.")
+            Text("Powers Makima chat, Read Aloud, Dictation Polish, and meeting summaries, all locally on this Mac. In Auto mode, alo uses the strongest downloaded MLX model that fits your Mac's memory, or a quick one such as Gemma 4 E2B while Dictation Polish is on.")
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, alignment: .leading)

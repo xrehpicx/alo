@@ -67,6 +67,7 @@ case "transcribe":
             && (rest.contains("--polish") || loadedConfig.localPolish)
         if localPolish {
             SpeechRewriter.setPreferredModel(loadedConfig.localLLMModel)
+            SpeechRewriter.setPolishesDictation(true)
             _ = await DictationRewriter.warmUp()
         }
         let terms = (value(of: "--vocab", in: rest) ?? "").split(separator: ",").map {
@@ -151,6 +152,7 @@ case "batch-eval":
             DisfluencyCleaner.shared.warmUp()
         }
         if localPolish {
+            SpeechRewriter.setPolishesDictation(true)
             _ = await DictationRewriter.warmUp()
         }
         func milliseconds(since start: Date) -> Double { (Date().timeIntervalSince(start) * 10_000).rounded() / 10 }

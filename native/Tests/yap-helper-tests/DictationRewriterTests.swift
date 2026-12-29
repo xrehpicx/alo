@@ -557,6 +557,48 @@ extension DictationRewriterTests {
             .accept)
     }
 
+    /// Answers Gemma 4 E2B gave to spoken sentences, each of which the guard used to turn down.
+    func testAcceptsLightGrammarRepair() {
+        for (input, output) in [
+            ("I went to the store and buyed some milk eggs and bread and then I come back home.",
+             "I went to the store and bought some milk, eggs, and bread, and then I came back home."),
+            ("He said that he will came to the office after lunch and bring the documents with him.",
+             "He said that he will come to the office after lunch and bring the documents with him."),
+            ("I seen the error yesterday but I forgot to write it down.",
+             "I saw the error yesterday but I forgot to write it down."),
+            ("There is less bugs in this version then in the last one.",
+             "There are fewer bugs in this version than in the last one."),
+            ("Is the tests passing now or do we still need to fix the flaky one?",
+             "Are the tests passing now or do we still need to fix the flaky one?"),
+            ("It is not clear to me why this one has to wait.", "It's not clear to me why this one has to wait."),
+            ("We dont have a test for this and I cant tell if it ever worked.",
+             "We don't have a test for this, and I can't tell if it ever worked."),
+            ("This one is to slow for the old machines.", "This one is too slow for the old machines."),
+        ] {
+            XCTAssertEqual(DictationRewriter.guarded(response: output, for: input, literal: true).verdict, .accept, output)
+        }
+    }
+
+    func testGrammarRepairIsNoWayInForOtherWords() {
+        for (input, output) in [
+            // A new "not", a "not" that goes, and one that was only missing its apostrophe.
+            ("We have a test for this and it works.", "We don't have a test for this and it works."),
+            ("We dont have a test for this one yet.", "We have a test for this one yet."),
+            // Not forms of one word, whatever they sound like.
+            ("Push the change to broad before the demo tonight.", "Push the change to prod before the demo tonight."),
+            ("I left the keys at the desk for you.", "I lost the keys at the desk for you."),
+            // "less" is still there, so "fewer" is one more claim and not its better spelling.
+            ("There is less noise in this version of the report.", "There is less noise and fewer in this version of the report."),
+            ("There are bugs in this version of the app.", "There are fewer bugs in this version of the app."),
+            // The first word of an instruction is still one that was said.
+            ("Is the build green on main right now?", "Check the build green on main right now?"),
+        ] {
+            let outcome = DictationRewriter.guarded(response: output, for: input, literal: true)
+            XCTAssertNotEqual(outcome.verdict, .accept, output)
+            XCTAssertEqual(outcome.text, input)
+        }
+    }
+
     func testThePolishDoesNotCloseAnUnfinishedPhrase() {
         func polished(_ input: String, _ response: String) -> String {
             let outcome = DictationRewriter.guarded(response: response, for: input)

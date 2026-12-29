@@ -95,10 +95,13 @@ enum DictationRewriter {
     /// Whether `polish` would ask the LLM about `text` at all. Cheap, and asks no engine: a caller
     /// that would wait for a cold one looks here first.
     static func shouldPolish(_ text: String, formattingRaw: Bool = false) -> Bool {
-        let count = extractWords(text).count
+        let count = wordCount(text)
         guard formattingRaw || count >= minimumPolishWords else { return false }
         return count <= maximumPolishWords
     }
+
+    /// Words as `shouldPolish` counts them: a dash or a lone apostrophe is none.
+    static func wordCount(_ text: String) -> Int { extractWords(text).count }
 
     static var isAvailable: Bool { SpeechRewriter.isEngineAvailable }
 
@@ -357,7 +360,15 @@ enum DictationRewriter {
         "no", "not", "never", "none", "nothing", "neither", "nor", "without",
         "don't", "doesn't", "didn't", "won't", "wouldn't", "can't", "cannot",
         "couldn't", "shouldn't", "isn't", "aren't", "wasn't", "weren't", "haven't", "hasn't",
+        "hadn't", "mustn't", "mightn't", "needn't", "shan't", "ain't",
     ]
+
+    /// Negations a recognizer or a keyboard left the apostrophe out of. A polish puts it back, which
+    /// is no new "not". "wont" and "cant" are words of their own, but nobody dictates those.
+    private static let bareNegations: [String: String] = {
+        let written = negations.filter { $0.contains("'") }
+        return Dictionary(uniqueKeysWithValues: written.map { ($0.replacingOccurrences(of: "'", with: ""), $0) })
+    }()
 
     private static let stopwords: Set<String> = [
         "a", "an", "the", "and", "or", "but", "so", "to", "of", "in", "on", "at", "for", "with", "from", "by",
@@ -367,6 +378,7 @@ enum DictationRewriter {
         "well", "also", "then", "there", "here", "do", "does", "did", "have", "has", "had", "will", "would",
         "could", "should", "can", "may", "might", "if", "when", "what", "which", "who", "where", "why", "how",
         "all", "any", "some", "into", "out", "up", "down", "over", "only", "please", "thanks", "thank",
+        "than", "too", "whom", "shall",
     ]
 
     private static let inventedLeadingOpeners: Set<String> = [
@@ -711,7 +723,7 @@ enum DictationRewriter {
             let addedSound = Vocabulary.soundKey(added)
             guard addedSound.count >= 2 else { continue }
             if let dropped = droppedIn.sorted().first(where: {
-                Vocabulary.soundKey($0) == addedSound && $0.prefix(4) != added.prefix(4)
+                Vocabulary.soundKey($0) == addedSound && $0.prefix(4) != added.prefix(4) && !isFormOfSameWord($0, added)
             }) {
                 return .reject("unhinted_swap:\(dropped)>\(added)")
             }
@@ -759,7 +771,10 @@ enum DictationRewriter {
                 return .reject("novel_word:\(word)")
             }
             if inLemmas == nil { inLemmas = lemmas(in: lowIn) }
-            if let lemma = lemmas(in: word).first, inLemmas?.contains(lemma) == true || inWordSet.contains(lemma) {
+            if let pair = countingPairs[word], inWordSet.contains(pair), !outCanon.contains(pair) { continue }
+            if let lemma = lemma(of: word),
+                inLemmas?.contains(lemma) == true || inWordSet.contains(lemma) || inStems.contains(stem(lemma))
+            {
                 continue
             }
             // The same word spelled better ("superbase" → "Supabase", "seperate" → "separate"): it takes
@@ -930,10 +945,11 @@ enum DictationRewriter {
 
     /// Dictionary forms of the words in `text` ("went" → "go", "given" → "give"), for the irregular
     /// inflections `stem` cannot see.
-    private static func lemmas(in text: String) -> Set<String> {
+    private static func lemmas(in text: String, language: NLLanguage? = nil) -> Set<String> {
         var found = Set<String>()
         let tagger = NLTagger(tagSchemes: [.lemma])
         tagger.string = text
+        if let language { tagger.setLanguage(language, range: text.startIndex..<text.endIndex) }
         tagger.enumerateTags(
             in: text.startIndex..<text.endIndex, unit: .word, scheme: .lemma,
             options: [.omitWhitespace, .omitPunctuation]
@@ -943,6 +959,21 @@ enum DictationRewriter {
         }
         return found
     }
+
+    /// The dictionary form of one word. The tagger cannot tell the language of a word by itself, and
+    /// takes "saw" for the tool.
+    private static func lemma(of word: String) -> String? {
+        word == "saw" ? "see" : lemmas(in: word, language: .english).first
+    }
+
+    /// "came" and "come", "buyed" and "bought": forms of one word, not two that sound alike.
+    private static func isFormOfSameWord(_ said: String, _ written: String) -> Bool {
+        func forms(_ word: String) -> Set<String> { Set([word, lemma(of: word) ?? word].map(stem)) }
+        return !forms(said).isDisjoint(with: forms(written))
+    }
+
+    /// Grammar picks one of these by what follows ("less bugs" → "fewer bugs"); they mean the same.
+    private static let countingPairs = ["fewer": "less", "less": "fewer", "many": "much", "much": "many"]
 
     /// What a respelled word may stand in for: each input word, and each pair said next to each other
     /// ("super base" for "Supabase").
@@ -1210,7 +1241,7 @@ enum DictationRewriter {
     private static func extractWords(_ text: String) -> [String] {
         let straight = curlyApostrophes.stringByReplacingMatches(
             in: text, range: NSRange(text.startIndex..<text.endIndex, in: text), withTemplate: "'")
-        return matches(of: wordRegex, in: straight.lowercased())
+        return matches(of: wordRegex, in: straight.lowercased()).map { bareNegations[$0] ?? $0 }
     }
 
     private static func matches(of regex: NSRegularExpression, in text: String) -> [String] {

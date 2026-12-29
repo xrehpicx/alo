@@ -84,6 +84,36 @@ final class LocalLLMModelChoiceTests: XCTestCase {
         XCTAssertEqual(on16GB, .gemma4_e2b)
     }
 
+    func testDictationPrefersGemmaE2BOverHeavierCachedModels() {
+        for heavy in [LocalLLMModelChoice.lfm25_8b_moe, .qwen3_8b, .gemma4_e4b, .qwen3_30b_a3b] {
+            let isCached: (LocalLLMModelChoice) -> Bool = { $0 == .gemma4_e2b || $0 == heavy }
+            XCTAssertEqual(LocalLLMPaths.bestCachedMLX(fitting: 64 * gb, forDictation: true, isCached: isCached), .gemma4_e2b)
+            // Without Dictation Polish nothing changes: the strongest one runs.
+            XCTAssertEqual(LocalLLMPaths.bestCachedMLX(fitting: 64 * gb, isCached: isCached), heavy)
+        }
+        XCTAssertEqual(LocalLLMPaths.bestCachedMLX(fitting: 64 * gb, forDictation: true, isCached: { _ in true }), .gemma4_e2b)
+    }
+
+    func testDictationTakesWhatIsThereWhenGemmaE2BIsNot() {
+        XCTAssertEqual(
+            LocalLLMPaths.bestCachedMLX(fitting: 36 * gb, forDictation: true) { $0 == .lfm25_8b_moe }, .lfm25_8b_moe)
+        XCTAssertEqual(
+            LocalLLMPaths.bestCachedMLX(fitting: 36 * gb, forDictation: true) { $0 == .lfm25_8b_moe || $0 == .qwen3_4b }, .qwen3_4b)
+        // Too big for this Mac is not an option, however well it is ranked.
+        XCTAssertEqual(LocalLLMPaths.bestCachedMLX(fitting: 8 * gb, forDictation: true, isCached: { _ in true }), .qwen35_08b)
+        XCTAssertNil(LocalLLMPaths.bestCachedMLX(fitting: 36 * gb, forDictation: true) { _ in false })
+    }
+
+    func testDictationOrderNamesEveryMLXModelOnce() {
+        XCTAssertEqual(LocalLLMModelChoice.dictationOrder.count, LocalLLMModelChoice.qualityOrder.count)
+        XCTAssertEqual(Set(LocalLLMModelChoice.dictationOrder), Set(LocalLLMModelChoice.qualityOrder))
+        // The front of the line is still in memory for the next take.
+        XCTAssertEqual(SpeechRewriter.mlxIdleTimeoutSeconds(for: LocalLLMModelChoice.dictationOrder[0]), 90)
+        XCTAssertEqual(SpeechRewriter.mlxIdleTimeoutSeconds(for: .lfm25_8b_moe), 60)
+        let waits = LocalLLMModelChoice.dictationOrder.map { SpeechRewriter.mlxIdleTimeoutSeconds(for: $0) }
+        XCTAssertEqual(waits.firstIndex(of: 60), waits.lastIndex(where: { $0 > 60 }).map { $0 + 1 }, "\(waits)")
+    }
+
     func testFitsAndGigabytes() {
         XCTAssertEqual(LocalLLMModelChoice.gigabytes(38_654_705_664), 36)
         XCTAssertTrue(LocalLLMModelChoice.lfm25_8b_moe.fits(physicalMemory: 24 * gb))
@@ -146,6 +176,20 @@ final class SpeechRewriterEngineTests: XCTestCase {
         XCTAssertEqual(
             SpeechRewriter.backend(for: .auto, mlxBinary: mlx, llamaServer: nil, physicalMemory: 8 * gb),
             .mlx(model: .qwen35_08b, binary: mlx))
+    }
+
+    func testAnExplicitChoiceIsNeverReplacedForDictation() {
+        XCTAssertEqual(
+            SpeechRewriter.backend(
+                for: .lfm25_8b_moe, mlxBinary: mlx, llamaServer: nil, physicalMemory: 36 * gb, bestCachedMLX: .gemma4_e2b),
+            .mlx(model: .lfm25_8b_moe, binary: mlx))
+        XCTAssertEqual(
+            SpeechRewriter.backend(
+                for: .auto, mlxBinary: mlx, llamaServer: nil, physicalMemory: 36 * gb,
+                bestCachedMLX: LocalLLMPaths.bestCachedMLX(fitting: 36 * gb, forDictation: true) {
+                    $0 == .gemma4_e2b || $0 == .lfm25_8b_moe
+                }),
+            .mlx(model: .gemma4_e2b, binary: mlx))
     }
 
     func testBackendFallsBackToLlamaServer() {
@@ -361,6 +405,19 @@ final class EnginePrewarmTests: XCTestCase {
         XCTAssertEqual(world.downloads, 0)
         await engine.shutdown()
         _ = await needed?.value
+    }
+
+    /// Switching Dictation Polish on warms the engine and tells it which model to be, in any order.
+    func testSwitchingPolishOnLeavesAnEngineThatIsStarting() async throws {
+        let world = try makeWorld()
+        let engine = world.engine()
+        let task = await engine.prewarmForDictation(while: { true })
+        XCTAssertNotNil(task)
+        await engine.moveToDictationModel()
+        let starting = await engine.isStarting
+        XCTAssertTrue(starting)
+        await engine.shutdown()
+        _ = await task?.value
     }
 
     /// A take begins with its pre-warm, and only then is the app recording, which calls off what was being
