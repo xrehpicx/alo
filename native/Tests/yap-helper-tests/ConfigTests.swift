@@ -311,13 +311,13 @@ final class ConfigTests: XCTestCase {
 
     /// Sum of the glyph's alpha, drawn at 4×.
     private func coverage(of state: MenuBarIcon.State) -> Double {
-        let size = 72
+        let width = Int(MenuBarIcon.size.width) * 4, height = Int(MenuBarIcon.size.height) * 4
         let context = CGContext(
-            data: nil, width: size, height: size, bitsPerComponent: 8, bytesPerRow: size * 4,
+            data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
             space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
         context.scaleBy(x: 4, y: 4)
         MenuBarIcon.draw(state, in: context)
-        let pixels = context.data!.bindMemory(to: UInt8.self, capacity: size * size * 4)
-        return (0..<(size * size)).reduce(0.0) { $0 + Double(pixels[$1 * 4 + 3]) / 255 }
+        let pixels = context.data!.bindMemory(to: UInt8.self, capacity: width * height * 4)
+        return (0..<(width * height)).reduce(0.0) { $0 + Double(pixels[$1 * 4 + 3]) / 255 }
     }
 }

@@ -246,10 +246,10 @@ Parakeet already writes punctuation, capitals and numbers ("$25", "3 o'clock"). 
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/menubar-dark.png">
-  <img src="docs/images/menubar-light.png" width="300" alt="Menu bar icons: ready, listening, transcribing, needs attention, off">
+  <img src="docs/images/menubar-light.png" width="420" alt="Menu bar icons: ready, dictating, recording a meeting, transcribing, needs attention, listening in Ambient, off">
 </picture>
 
-Ready, listening, transcribing, needs attention (a permission is missing), and off. The switch at the top of the menu turns alo off without quitting: the hotkey goes back to macOS, nothing reads the screen, and the microphone is released. The model stays loaded, so turning it back on is instant. Below the switch are the status, recent dictations, and switches for formatting, auto-send and sounds.
+Ready, dictating, recording a meeting, transcribing, needs attention (a permission is missing), listening in Ambient, and off. The switch at the top of the menu turns alo off without quitting: the hotkey goes back to macOS, nothing reads the screen, and the microphone is released. The model stays loaded, so turning it back on is instant. Below the switch are the status, recent dictations, and switches for formatting, auto-send and sounds.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/pill-states-dark.png">

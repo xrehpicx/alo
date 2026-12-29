@@ -65,28 +65,29 @@ final class DocsImagesTests: XCTestCase {
     }
 
     func testMenuBarGlyphs() throws {
-        let states: [MenuBarIcon.State] = [.idle, .recording, .transcribing, .attention, .off]
+        let states: [MenuBarIcon.State] = [.idle, .recording, .recordingMeeting, .transcribing, .attention, .ambient, .off]
         let scale: CGFloat = 4
-        let cell: CGFloat = 30
+        let icon = MenuBarIcon.size
+        let cell = CGSize(width: icon.width + 12, height: icon.height + 12)
         for (name, background, ink) in [("light", NSColor(white: 0.96, alpha: 1), NSColor.black),
                                         ("dark", NSColor(white: 0.12, alpha: 1), NSColor.white)] {
-            let size = CGSize(width: cell * CGFloat(states.count) * scale, height: cell * scale)
+            let size = CGSize(width: cell.width * CGFloat(states.count) * scale, height: cell.height * scale)
             let context = CGContext(data: nil, width: Int(size.width), height: Int(size.height), bitsPerComponent: 8,
                                     bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
                                     bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
             context.setFillColor(background.cgColor)
             context.fill(CGRect(origin: .zero, size: size))
             for (index, state) in states.enumerated() {
-                let layer = CGLayer(context, size: CGSize(width: 18 * scale, height: 18 * scale), auxiliaryInfo: nil)!
+                let layer = CGLayer(context, size: CGSize(width: icon.width * scale, height: icon.height * scale), auxiliaryInfo: nil)!
                 let glyph = layer.context!
                 glyph.scaleBy(x: scale, y: scale)
                 MenuBarIcon.draw(state, in: glyph)
                 // Tint the template the way the menu bar does.
                 glyph.setBlendMode(.sourceIn)
                 glyph.setFillColor(ink.cgColor)
-                glyph.fill(CGRect(x: 0, y: 0, width: 18, height: 18))
-                let origin = CGPoint(x: (CGFloat(index) * cell + 6) * scale, y: 6 * scale)
-                context.draw(layer, in: CGRect(origin: origin, size: CGSize(width: 18 * scale, height: 18 * scale)))
+                glyph.fill(CGRect(origin: .zero, size: icon))
+                let origin = CGPoint(x: (CGFloat(index) * cell.width + 6) * scale, y: 6 * scale)
+                context.draw(layer, in: CGRect(origin: origin, size: CGSize(width: icon.width * scale, height: icon.height * scale)))
             }
             try png(context.makeImage()!, to: directory.appendingPathComponent("menubar-\(name).png"))
         }
