@@ -8,6 +8,47 @@ final class FormatterTests: XCTestCase {
         XCTAssertEqual(Formatter.format(input), expected, file: file, line: line)
     }
 
+    // MARK: - Casing where words were deleted
+
+    func testDeletedWordsHandOverTheEndOfTheirSentence() {
+        func mended(_ before: String, _ dropped: [String], _ after: String) -> String {
+            let words = after.split(separator: " ").map(String.init)
+            let seam = DisfluencyCleaner.mendingSeam(before: before, dropped: dropped[...], after: words)
+            return ([seam.before, seam.after] + words.dropFirst()).joined(separator: " ")
+        }
+        // The sentence was over: its period stays.
+        XCTAssertEqual(mended("there,", ["you", "know."], "The store is open"), "there. The store is open")
+        XCTAssertEqual(mended("going", ["um?"], "We are late"), "going? We are late")
+        // It was not: the capital goes.
+        XCTAssertEqual(mended("the,", ["um."], "Button on the left"), "the button on the left")
+        XCTAssertEqual(mended("and,", ["uh."], "Sam is looking"), "and Sam is looking", "a name keeps its capital")
+        XCTAssertEqual(mended("and", ["uh."], "I think so"), "and I think so")
+        XCTAssertEqual(mended("the", ["um."], "API is down"), "the API is down")
+        // Nothing ended, or it ended already.
+        XCTAssertEqual(mended("the", ["um,"], "Button on the left"), "the Button on the left")
+        XCTAssertEqual(mended("done.", ["Um."], "The store is open"), "done. The store is open")
+    }
+
+    func testWordsTypedInLowercaseNeverOpenWithACapital() {
+        for word in ["iPhone", "macOS", "package.json", "raj@example.com", "3pm", "Sam"] {
+            XCTAssertEqual(DisfluencyCleaner.capitalizingOpening(word), word)
+        }
+        XCTAssertEqual(DisfluencyCleaner.capitalizingOpening("the"), "The")
+        XCTAssertEqual(DisfluencyCleaner.capitalizingOpening("\"the"), "\"The")
+    }
+
+    func testAFillerWithAPeriodLeavesNoCapitalInTheMiddle() {
+        for (said, written) in [
+            ("I want to move the, um. Button to the left side.", "I want to move the button to the left side."),
+            ("The build is broken and, uh. Sam is looking at it.", "The build is broken and Sam is looking at it."),
+            ("We shipped it, um. The tests pass.", "We shipped it. The tests pass."),
+            ("Um. The tests pass.", "The tests pass."),
+            ("We shipped it. Um. The tests pass.", "We shipped it. The tests pass."),
+        ] {
+            XCTAssertEqual(Dictation.text(from: said, format: true, useFDT: false, screen: nil), written)
+        }
+    }
+
     func testCompanySuffixInsideNounPhrase() {
         assertFormats("Open the Blue Studio Inc. workspace. then check it.",
                       "Open the Blue Studio Inc. workspace. Then check it.")

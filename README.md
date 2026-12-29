@@ -305,7 +305,7 @@ Stored in `~/.config/yap/config.json`. Change it with `yap config set <key> <val
 | `model` | `fluid-speech-pro` | See below |
 | `paste` | `auto` | `auto` pastes into text fields and copies otherwise. `always` always pastes. `clipboard` only copies |
 | `format` | `true` | Apply the formatting rules above |
-| `localPolish` | `true` | Use the built-in MLX local language model (speculative KV-cache + prompt-lookup decoding, ~0–16 ms at key-up; auto-picks `Qwen 3.5 0.8B` on 8 GB Macs or `Gemma 4 E2B` on 16 GB+ Macs) for grammar, self-correction, and app-aware tone |
+| `localPolish` | `true` | Use the built-in MLX local language model (speculative KV-cache + prompt-lookup decoding; most of it is done before key-up, which waits up to 250 ms for the rest; auto-picks `Qwen 3.5 0.8B` on 8 GB Macs or `Gemma 4 E2B` on 16 GB+ Macs) for grammar, self-correction, and app-aware tone |
 | `localLLMModel` | `auto` | `auto`, `qwen3.5-0.8b`, `gemma-4-e2b`, `lfm2.5-8b-moe`, or legacy `lfm2.5-1.2b` |
 | `sendApps` | `[]` | Bundle IDs of apps where alo presses Return after pasting; `"*"` means every app |
 | `screenContext` | `true` | Listen for unusual words visible on screen (see [Screen context](#screen-context)) |

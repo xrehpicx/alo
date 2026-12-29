@@ -133,17 +133,45 @@ actor SpeechRewriter {
 
     // MARK: - Model selection
 
-    private static let selection = OSAllocatedUnfairLock<LocalLLMModelChoice>(initialState: .auto)
+    private struct Selection {
+        var choice = LocalLLMModelChoice.auto
+        var polishesDictation = false
+    }
+
+    private static let selection = OSAllocatedUnfairLock(initialState: Selection())
 
     /// The model picked in Settings (may be `.auto`).
-    static var selectedModel: LocalLLMModelChoice { selection.withLock { $0 } }
+    static var selectedModel: LocalLLMModelChoice { selection.withLock { $0.choice } }
+
+    /// Whether Dictation Polish is on, which decides what `.auto` runs. One engine serves every
+    /// feature, so it is the feature with a deadline that gets to choose. A model the user picked
+    /// themselves is never changed by this.
+    static var polishesDictation: Bool { selection.withLock { $0.polishesDictation } }
+
+    /// Applies the Dictation Polish switch. Switching it on moves a running `.auto` engine to the
+    /// dictation model. Switching it off leaves the engine alone: the next start picks again.
+    nonisolated static func setPolishesDictation(_ isOn: Bool) {
+        let restarts = selection.withLock { current -> Bool in
+            defer { current.polishesDictation = isOn }
+            return isOn && !current.polishesDictation && current.choice == .auto
+        }
+        guard restarts else { return }
+        Task { await shared.moveToDictationModel() }
+    }
+
+    /// Only an engine that is up with another model makes way. One that is still starting is left to
+    /// finish: the switch that got us here usually started it, and with the right model.
+    func moveToDictationModel() {
+        guard isRunning, let desired = setup.backend(), desired != runningBackend else { return }
+        selectionChanged()
+    }
 
     /// Applies the Settings choice. Switching restarts the engine in the background (never blocks the UI);
     /// an idle engine just starts with the new model next time it is needed.
     nonisolated static func setPreferredModel(_ choice: LocalLLMModelChoice) {
         let changed = selection.withLock { current -> Bool in
-            defer { current = choice }
-            return current != choice
+            defer { current.choice = choice }
+            return current.choice != choice
         }
         guard changed else { return }
         Task { await shared.selectionChanged() }
@@ -166,8 +194,8 @@ actor SpeechRewriter {
 
     /// Resolves the engine for `choice`: MLX whenever `yap-mlx` is available and the model is an MLX one,
     /// else `llama-server` (the legacy GGUF), else nil.
-    /// When `choice == .auto` and `bestCachedMLX` is provided (from disk), uses the strongest already-cached
-    /// MLX model that fits this Mac's unified memory so Makima automatically runs the best local model on disk.
+    /// When `choice == .auto` and `bestCachedMLX` is provided (from disk), uses that already-cached MLX model
+    /// if it fits this Mac's unified memory (see `LocalLLMPaths.bestCachedMLX` for how it is picked).
     static func backend(
         for choice: LocalLLMModelChoice,
         mlxBinary: URL?,
@@ -191,11 +219,13 @@ actor SpeechRewriter {
     }
 
     static var currentBackend: Backend? {
-        backend(
-            for: selectedModel,
+        let current = selection.withLock { $0 }
+        return backend(
+            for: current.choice,
             mlxBinary: LocalLLMPaths.mlxBinary(),
             llamaServer: locateLlamaServer(),
-            bestCachedMLX: selectedModel == .auto ? LocalLLMPaths.bestCachedMLX() : nil)
+            bestCachedMLX: current.choice == .auto
+                ? LocalLLMPaths.bestCachedMLX(forDictation: current.polishesDictation) : nil)
     }
 
     /// True when some local engine can run (bundled `yap-mlx` or Homebrew `llama-server`).

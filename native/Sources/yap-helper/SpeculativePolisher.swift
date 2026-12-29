@@ -197,15 +197,31 @@ private final class FirstResumeBox<T: Sendable>: @unchecked Sendable {
 actor SpeculativePolisher {
     typealias Finalizer = @Sendable (PolishWork) async -> Dictation.Output
 
-    /// Key-up budget for a polish that is not already memoized. Past this, deterministic
-    /// formatting ships immediately (~0 ms extra) instead of blocking paste for 260–500 ms.
-    static let keyUpPolishDeadlineMs = 30
+    /// How long key-up waits for a polish that is not already memoized. Gemma 4 E2B takes about
+    /// 75 ms to find nothing to change in a clause and 100 to 400 ms to change something, and it has
+    /// usually had a head start since the speaker went quiet. The 30 ms this used to be were over
+    /// before any of those, so nearly every take was delivered without its polish.
+    static let keyUpPolishDeadlineMs = 250
 
     /// Give an automatically submitted message a little more time before sending.
-    static let sendKeyUpPolishDeadlineMs = 300
+    static let sendKeyUpPolishDeadlineMs = 400
 
-    nonisolated static func polishKeyUpDeadlineMs(willPressReturn: Bool) -> Int {
-        willPressReturn ? sendKeyUpPolishDeadlineMs : keyUpPolishDeadlineMs
+    /// What the wait may bring the time since key-up to. The recognizer and the join in front of it
+    /// can have used most of that up.
+    static let keyUpPolishTotalMs = 500
+    static let sendKeyUpPolishTotalMs = 700
+
+    /// The least a polish is given however late it is: long enough to pick up one that is ready, and
+    /// for a message that cannot be edited afterwards what it always had.
+    static let minimumPolishDeadlineMs = 30
+    static let minimumSendPolishDeadlineMs = 300
+
+    /// - Parameter sinceKeyUpMs: how long the speaker has been waiting already.
+    nonisolated static func polishKeyUpDeadlineMs(willPressReturn: Bool, sinceKeyUpMs: Int = 0) -> Int {
+        let (budget, total, least) = willPressReturn
+            ? (sendKeyUpPolishDeadlineMs, sendKeyUpPolishTotalMs, minimumSendPolishDeadlineMs)
+            : (keyUpPolishDeadlineMs, keyUpPolishTotalMs, minimumPolishDeadlineMs)
+        return max(least, min(budget, total - max(0, sinceKeyUpMs)))
     }
 
     /// Evaluates before calling `resolveFinalWithDeadline` whether the take will immediately
@@ -448,7 +464,8 @@ actor SpeculativePolisher {
         // What had settled before key-up is still good. Only the unfinished end goes unpolished.
         guard polishesByClause(context) else { return .deadlineFallback(fallback: fallback) }
         let parts = Self.separatingCommand(fallback.output.text, rules: context.voiceCommands)
-        let settled = await clauses.settled(parts.body, takeID: key.takeID, scope: Self.scope(of: key))
+        let settled = await clauses.settled(
+            parts.body, takeID: key.takeID, scope: Self.scope(of: key), closers: Self.closers(for: parts))
         await clauses.cancelAll()
         return .deadlineFallback(fallback: SyncPolishMemo.Entry(
             output: Self.output(fallback.output, polishedBody: settled, parts: parts), elapsedMs: fallback.elapsedMs))
@@ -489,7 +506,7 @@ actor SpeculativePolisher {
             priority: priority, group: nil, seq: nil, draftHint: nil)
         let hints = base.trace.learned.hints
         let body = await clauses.polish(
-            parts.body, takeID: key.takeID, scope: Self.scope(of: key), priority: priority
+            parts.body, takeID: key.takeID, scope: Self.scope(of: key), priority: priority, closers: Self.closers(for: parts)
         ) { request in
             await clauseFinalizer(work, hints, request)
         }
@@ -504,6 +521,12 @@ actor SpeculativePolisher {
         output.trace.polishChanged = polishedBody != parts.body
         output.text = polishedBody + parts.command
         return output
+    }
+
+    /// A take that ends in a command is on its way out. It gets the "?" it needs, and no period it
+    /// was not given (see `Dictation.finalizeDetailed`).
+    private static func closers(for parts: (body: String, command: String)) -> String {
+        parts.command.isEmpty ? ClausePolisher.closers : "?"
     }
 
     /// Keeps a trailing voice command ("send message") out of the model's hands.
