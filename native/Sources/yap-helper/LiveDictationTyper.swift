@@ -2211,7 +2211,13 @@ final class LiveDictationTyper: @unchecked Sendable {
         )
         /// Session was `.detached` — copied smart payload (`Rest copied` or `Copied`), NEVER duplicate-pastes!
         case detachedCopied(payload: SmartClipboardPayload)
+        /// Something is locked: nothing more was typed, and nothing copied.
+        case withheld
     }
+
+    /// Whether the words of this take may still go anywhere. Asked before each word is typed, before
+    /// the final text, and before anything is copied. A lock this app hears of cancels the session too.
+    var mayDeliver: () -> Bool = { true }
 
     struct ParkedInfo: Equatable, Sendable {
         let originPID: pid_t
@@ -2389,7 +2395,7 @@ final class LiveDictationTyper: @unchecked Sendable {
     ) {
         cancel()
 
-        guard AXIsProcessTrusted(), config.paste != .clipboard, let snapshot = targetSnapshot else {
+        guard config.paste != .clipboard, let snapshot = targetSnapshot, PasteAccess.allows(snapshot.bundleID) else {
             return
         }
 
@@ -2732,6 +2738,10 @@ final class LiveDictationTyper: @unchecked Sendable {
     @MainActor
     func copyAndDismissParked() -> String? {
         guard isParked, let ctx = parkedContext else { return nil }
+        guard mayDeliver() else {
+            cancel()
+            return nil
+        }
         Inserter.copyPlainText(ctx.finalText, transient: false)
         clearParkedState(notifyClear: true)
         return ctx.finalText
@@ -2829,6 +2839,7 @@ final class LiveDictationTyper: @unchecked Sendable {
             self.stateMachine.applyReturnCheck(lastResult, bufferedWords: 0)
             self.notifyStateChange()
 
+            if wasParked, !self.mayDeliver() { return self.cancel() }
             if wasParked, let ctx = self.parkedContext {
                 let fieldText = self.readCurrentOriginFieldText()
                 let payload = SmartDetachedClipboard.resolve(
@@ -2885,6 +2896,7 @@ final class LiveDictationTyper: @unchecked Sendable {
 
     @MainActor
     private func beginDrainingAfterSafeReturn(session: UInt64, wasParked: Bool) async {
+        guard mayDeliver() else { return cancel() }
         if wasParked {
             guard let ctx = parkedContext else { return }
             let wordCount = max(1, ctx.tailWords.count)
@@ -2900,7 +2912,7 @@ final class LiveDictationTyper: @unchecked Sendable {
                    let expectedCount = ctx.autoCopyChangeCount,
                    NSPasteboard.general.changeCount == expectedCount
                 {
-                    snap.restore(to: NSPasteboard.general)
+                    snap.restore(to: SystemClipboard.general)
                 }
                 stateMachine.finishDraining(wasParked: true)
                 notifyStateChange()
@@ -3119,6 +3131,10 @@ final class LiveDictationTyper: @unchecked Sendable {
     ) async -> KeyUpOutcome {
         let session = sessionID
         await drainInFlightTyping()
+        guard mayDeliver() else {
+            cancel()
+            return .withheld
+        }
         guard session == sessionID, !Task.isCancelled else { return .liveFinalized(allowPostActions: false) }
 
         // If we thought we were in `.live` but focus slipped away before key-up finished transcribing,
@@ -3168,6 +3184,10 @@ final class LiveDictationTyper: @unchecked Sendable {
             guard sessionID == session else { return .liveFinalized(allowPostActions: false) }
             if repair == .uncertain || (repair == .unavailable &&
                 patch.needsRecovery(before: before, after: alreadyTypedText, final: effectiveFinalPasteText)) {
+                guard mayDeliver() else {
+                    cancel()
+                    return .withheld
+                }
                 // Never auto-submit a partial draft or paste over an unverified field.
                 let payload = SmartClipboardPayload(text: finalText, kind: .fullText,
                     toastTitle: "Full dictation copied", toastDetail: "Couldn’t verify the final edit. Paste only if needed.")
@@ -3186,6 +3206,10 @@ final class LiveDictationTyper: @unchecked Sendable {
             let appName = targetAppName ?? "App"
             let bundleID = targetBundleID
             let tailWords = StablePrefixConsensus.tokenize(patch.textToInsert)
+            guard mayDeliver() else {
+                cancel()
+                return .withheld
+            }
             var prevSnapshot: Inserter.PasteboardSnapshot?
             var copyChangeCount: Int?
             if autoCopyWhenNoField {
@@ -3221,6 +3245,10 @@ final class LiveDictationTyper: @unchecked Sendable {
                 finalText: finalText,
                 originFieldText: fieldText
             )
+            guard mayDeliver() else {
+                cancel()
+                return .withheld
+            }
             Inserter.copyPlainText(payload.text, transient: false)
             finishVisualsAndLocator(immediately: false)
             resetState()
@@ -3341,6 +3369,7 @@ final class LiveDictationTyper: @unchecked Sendable {
     @MainActor
     private func typeBatch(_ word: String, session: UInt64) async {
         guard !word.isEmpty else { return }
+        guard mayDeliver() else { return cancel() }
         guard verifyOriginFocusLocked() else {
             pendingWordQueue.insert(word, at: 0)
             transitionToHeld(reason: "pre_word_focus_check")
@@ -3611,7 +3640,7 @@ final class LiveDictationTyper: @unchecked Sendable {
         guard LiveDraftEdit.Field.canSelect(in: element) else { return unavailable }
         guard stillActive(), LiveDraftEdit.Field.select(edit.range, in: element) else { return failed("select") }
         func verified() -> Bool {
-            stillActive() && readBack().map(edit.selected) == true
+            mayDeliver() && stillActive() && readBack().map(edit.selected) == true
         }
         if !verified() { try? await Task.sleep(nanoseconds: 20_000_000) }
         guard verified() else { return failed("selection readback") }
@@ -3659,7 +3688,7 @@ final class LiveDictationTyper: @unchecked Sendable {
             }
         }
 
-        guard active(), !patch.textToInsert.isEmpty, verifyOriginFocusLocked() else { return }
+        guard active(), !patch.textToInsert.isEmpty, mayDeliver(), verifyOriginFocusLocked() else { return }
 
         let chunks = SyntheticUnicodeTyper.utf16Chunks(for: patch.textToInsert)
         let chunkDelay = SyntheticUnicodeTyper.interChunkDelayNanoseconds(chunkCount: chunks.count)

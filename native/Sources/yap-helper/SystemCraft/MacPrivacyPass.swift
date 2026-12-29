@@ -14,20 +14,27 @@ final class MacPrivacyEpoch: @unchecked Sendable {
 /// Leave to do one thing with something private. There is none while anything is locked, and the
 /// first lock or Forget after it was given takes it back for good, also when that is over by the
 /// time anybody looks.
+///
+/// What counts as locked is `isOpen`'s to say: everything, unless the caller names less.
 struct MacPrivacyPass: Sendable, Equatable {
     private let privacy: @Sendable () -> MacSystemPrivacy
     private let epoch: @Sendable () -> UInt64
+    private let isOpen: @Sendable (MacSystemPrivacy) -> Bool
     private let began: UInt64
 
-    init?(privacy: @escaping @Sendable () -> MacSystemPrivacy, epoch: @escaping @Sendable () -> UInt64) {
+    init?(
+        privacy: @escaping @Sendable () -> MacSystemPrivacy, epoch: @escaping @Sendable () -> UInt64,
+        isOpen: @escaping @Sendable (MacSystemPrivacy) -> Bool = { !$0.isClosed }
+    ) {
         // Counted first: a lock between the two lines is then seen by either.
         began = epoch()
-        guard !privacy().isClosed else { return nil }
+        guard isOpen(privacy()) else { return nil }
         self.privacy = privacy
         self.epoch = epoch
+        self.isOpen = isOpen
     }
 
-    var isValid: Bool { !privacy().isClosed && epoch() == began }
+    var isValid: Bool { isOpen(privacy()) && epoch() == began }
 
     /// Two of the same time are taken back by the same lock.
     static func == (a: MacPrivacyPass, b: MacPrivacyPass) -> Bool { a.began == b.began }

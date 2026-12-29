@@ -349,13 +349,14 @@ final class ScanToCursorTests: XCTestCase {
     func testTheClipboardIsPutBackWhenNothingWasSent() throws {
         let board = NSPasteboard(name: .init("yap-tests-\(UUID().uuidString)"))
         defer { board.releaseGlobally() }
+        let clipboard = SystemClipboard { board }
         board.clearContents()
         board.setString("the user's own", forType: .string)
         guard board.string(forType: .string) == "the user's own" else {
-            XCTAssertNil(Inserter.loadClipboard("words", board: board), "a clipboard that keeps nothing is never pasted")
+            XCTAssertNil(Inserter.loadClipboard("words", board: clipboard), "a clipboard that keeps nothing is never pasted")
             throw XCTSkip("There is no pasteboard server here")
         }
-        let loaded = try XCTUnwrap(Inserter.loadClipboard("words", board: board))
+        let loaded = try XCTUnwrap(Inserter.loadClipboard("words", board: clipboard))
         XCTAssertEqual(board.string(forType: .string), "words")
         XCTAssertTrue(loaded.isCurrent())
         loaded.putBack()

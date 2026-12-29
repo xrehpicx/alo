@@ -138,7 +138,7 @@ struct PhoneSyncSettingsSection: View {
     }
 
     private var footerText: String {
-        guard enabled else { return "Off. This Mac isn’t listening for an iPhone." }
+        guard enabled else { return "Off. This Mac isn’t listening for an iPhone. \(CollabCopy.localNetwork)" }
         if let error = snapshot.error { return "Couldn’t start iPhone Sync: \(error)" }
         guard snapshot.isRunning, let port = snapshot.port else { return "Starting…" }
         var parts = ["Listening on port \(port)."]
@@ -146,7 +146,7 @@ struct PhoneSyncSettingsSection: View {
             parts.append("Local Network access is off, so your iPhone needs this Mac’s address to connect.")
         }
         if store.config.phoneSyncAutoPasteEnabled && !store.state.accessibility {
-            parts.append("Auto-paste needs Accessibility access for alo.")
+            parts.append("Auto-paste needs alo allowed under \(PasteAccess.pageName()).")
         }
         if store.config.ambientEncryptWithSecureEnclave {
             parts.append("Recent conversation turns stay on this Mac while the Ambient Vault is on.")

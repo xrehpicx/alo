@@ -138,7 +138,7 @@ struct MakimaCommandSheet: View {
         if !store.ambientSnapshot.isActivelyListening { return "Voice commands are paused while Ambient is off or paused." }
         if !store.activeAmbientMutedPeers.isEmpty { return "A nearby privacy mute is active." }
         if !store.state.modelReady { return "Waiting for the local speech model." }
-        if !store.state.accessibility { return "Allow Accessibility for alo in System Settings." }
+        if !store.state.accessibility { return "Allow alo under \(PasteAccess.pageName()) in System Settings." }
         return nil
     }
 

@@ -237,7 +237,8 @@ struct HotkeySpec {
 
 /// Watches the keyboard with a session event tap and reports hotkey transitions.
 /// Any of `specs` starts a take; while one is held the others are ignored.
-/// Needs the Accessibility permission; `start()` returns false until it is granted.
+/// The tap needs the Accessibility permission. Without it `start(trusted:)` falls back to plain
+/// shortcuts, which macOS delivers itself (`PlainShortcuts`).
 final class HotkeyMonitor {
     /// Marks events this process posts, so the tap can ignore its own ⌘V.
     static let syntheticEventTag: Int64 = 0x7961_7021
@@ -334,6 +335,15 @@ final class HotkeyMonitor {
         case rewriteSelection, scanToCursor
 
         var needsLiveMeeting: Bool { self == .meetingBookmark || self == .meetingNote }
+
+        /// The others read or change the app in front, or would keep their keys from every app
+        /// outside a meeting.
+        var worksWithoutAccess: Bool {
+            switch self {
+            case .meetingToggle, .readClipboard, .speakImage, .quickRecap: return true
+            case .meetingBookmark, .meetingNote, .rewriteSelection, .scanToCursor: return false
+            }
+        }
     }
 
     /// Key/mouse/modifier tracking for one auxiliary shortcut, independent from dictation `held`.
@@ -431,9 +441,96 @@ final class HotkeyMonitor {
     }
 
     /// The main hotkey, the one menus and hints name.
-    var primary: HotkeySpec { specs[0] }
+    var primary: HotkeySpec { activeSpecs[0] }
 
-    var isRunning: Bool { tap != nil }
+    /// What starts a take right now. Never empty.
+    var activeSpecs: [HotkeySpec] { isPlainOnly ? plainSpecs : specs }
+
+    /// Without the permission only plain shortcuts work.
+    var isPlainOnly = false
+
+    /// Whether every key is watched, which takes the permission.
+    var hasTap: Bool { tap != nil }
+
+    var isRunning: Bool { tap != nil || plain != nil }
+
+    /// A shortcut is being held, and whatever listens for it has to stay to see it let go.
+    var isHolding: Bool { held != nil }
+
+    /// macOS took the tap away for a moment, or for good: it also does that when the permission goes.
+    var onTapDisabled: (() -> Void)?
+
+    private var plain: PlainShortcuts?
+    /// Replaceable in tests.
+    var makePlainShortcuts: () -> PlainShortcuts = { PlainShortcuts() }
+    private lazy var plainSpecs = HotkeySpec.plainDictation(
+        from: specs, besides: slots.map(\.spec), switchesInputSource: KeyboardLayouts.useControlOptionSpace)
+
+    /// The shortcut that works in every app, whatever the user allowed.
+    var plainPrimary: HotkeySpec { plainSpecs[0] }
+
+    /// Starts with everything the permission allows. False when nothing starts a take. Allowed in
+    /// some apps only, alo keeps the plain shortcuts as well, for all the others. Called again when
+    /// the permission changes: without it the tap goes at once, and a key held then counts as let go.
+    func start(trusted: Bool, everywhere: Bool = true) -> Bool {
+        if trusted, start() {
+            if everywhere { stopPlain() } else { _ = startPlain() }
+            isPlainOnly = false
+            return true
+        }
+        isPlainOnly = true
+        let letGo = tap == nil ? nil : held
+        stopTap()
+        if let letGo { onUp?(letGo) }
+        return startPlain()
+    }
+
+    private func startPlain() -> Bool {
+        guard plain == nil else { return true }
+        let shortcuts = makePlainShortcuts()
+        var canDictate = false
+        for spec in plainSpecs {
+            let added = shortcuts.add(spec) { [weak self] isDown in
+                guard let self else { return }
+                if isDown {
+                    guard self.held == nil else { return }
+                    self.held = spec
+                    self.onDown?(spec)
+                } else if self.held?.sameKeys(as: spec) == true {
+                    self.held = nil
+                    self.onUp?(spec)
+                }
+            }
+            if added { canDictate = true } else { Log.info("macOS did not give alo \(spec.description)") }
+        }
+        for slot in slots where slot.action.worksWithoutAccess {
+            shortcuts.add(slot.spec) { [weak self] isDown in if isDown { self?.perform(slot.action) } }
+        }
+        guard canDictate else { return false }
+        plain = shortcuts
+        return true
+    }
+
+    private func stopPlain() {
+        guard let plain else { return }
+        plain.removeAll()
+        self.plain = nil
+        held = nil
+    }
+
+    /// While a take is under way Esc cancels it. The tap sees Esc anyway; a plain shortcut takes it
+    /// from every other app, so it is held no longer than that.
+    func setTakeActive(_ active: Bool) {
+        guard let plain else { return }
+        if active {
+            plain.holdEscape(with: plainSpecs) { [weak self] in
+                // Not from inside the event: cancelling gives Esc back.
+                DispatchQueue.main.async { _ = self?.onEscape?() }
+            }
+        } else {
+            plain.releaseEscape()
+        }
+    }
 
     /// True when standalone `fn` / Globe is one of Yap's configured hotkeys, so bare `fn` taps
     /// are swallowed before macOS opens the Emoji & Symbols picker.
@@ -457,18 +554,7 @@ final class HotkeyMonitor {
             let monitor = Unmanaged<HotkeyMonitor>.fromOpaque(refcon).takeUnretainedValue()
             return monitor.handle(type: type, event: event) ? nil : Unmanaged.passUnretained(event)
         }
-        // Prefer `.cghidEventTap` so standalone `fn` / Globe is intercepted before HIToolbox opens
-        // the Emoji & Symbols picker; fall back to `.cgSessionEventTap` if unavailable.
-        let created =
-            CGEvent.tapCreate(
-                tap: .cghidEventTap, place: .headInsertEventTap, options: .defaultTap,
-                eventsOfInterest: mask, callback: callback,
-                userInfo: Unmanaged.passUnretained(self).toOpaque())
-            ?? CGEvent.tapCreate(
-                tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
-                eventsOfInterest: mask, callback: callback,
-                userInfo: Unmanaged.passUnretained(self).toOpaque())
-        guard let tap = created else { return false }
+        guard let tap = makeTap(mask, callback, Unmanaged.passUnretained(self).toOpaque()) else { return false }
         let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
         CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
         CGEvent.tapEnable(tap: tap, enable: true)
@@ -477,8 +563,25 @@ final class HotkeyMonitor {
         return true
     }
 
+    /// Replaceable in tests, which have no permission to make one.
+    var makeTap: (CGEventMask, @escaping CGEventTapCallBack, UnsafeMutableRawPointer) -> CFMachPort? = { mask, callback, context in
+        // Prefer `.cghidEventTap` so standalone `fn` / Globe is intercepted before HIToolbox opens
+        // the Emoji & Symbols picker; fall back to `.cgSessionEventTap` if unavailable.
+        CGEvent.tapCreate(
+            tap: .cghidEventTap, place: .headInsertEventTap, options: .defaultTap,
+            eventsOfInterest: mask, callback: callback, userInfo: context)
+            ?? CGEvent.tapCreate(
+                tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
+                eventsOfInterest: mask, callback: callback, userInfo: context)
+    }
+
     /// Removes the event tap, so keys reach other apps without passing through Yap at all.
     func stop() {
+        stopPlain()
+        stopTap()
+    }
+
+    private func stopTap() {
         guard let tap else { return }
         CGEvent.tapEnable(tap: tap, enable: false)
         if let source { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) }
@@ -575,6 +678,7 @@ final class HotkeyMonitor {
     private func handleHotkey(type: CGEventType, event: CGEvent) -> Bool {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
+            onTapDisabled?()
             swallowedFnDown = false
             swallowSpaceUp = false
             swallowReturnUp = nil

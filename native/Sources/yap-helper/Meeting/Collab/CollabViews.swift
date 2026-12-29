@@ -554,7 +554,7 @@ struct VoiceprintSyncSheet: View {
                 CollabCard {
                     VStack(alignment: .leading, spacing: 8) {
                         Text("Nearby is off").font(.system(size: 12.5, weight: .semibold))
-                        Text("Turn it on to find nearby alo devices on this network. macOS will ask to allow Local Network access.")
+                        Text("Turn it on to find nearby alo devices on this network. \(CollabCopy.localNetwork)")
                             .font(.system(size: 11)).foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                         Button("Turn On Nearby") {
@@ -786,7 +786,7 @@ struct NearbySettingsSection: View {
                 }
             )) {
                 Text("Find nearby alo devices")
-                Text("Sync Voice IDs with nearby alo devices, end-to-end encrypted on your network.")
+                Text("Sync Voice IDs with nearby alo devices, end-to-end encrypted on your network. \(CollabCopy.localNetwork)")
             }
 
             if store.config.collabEnabled && store.nearbySnapshot.permissionDenied {
@@ -909,6 +909,12 @@ struct NearbySettingsSection: View {
 
 // MARK: - Walkthrough
 
+enum CollabCopy {
+    /// Why macOS asks, wherever something is switched on that makes it ask.
+    static let localNetwork =
+        "macOS asks for Local Network access. It is only for nearby alo chats, iPhone sync and shared meetings, never for internet traffic."
+}
+
 /// The walkthrough's Nearby step: what it is, what it's for, and the switch.
 struct NearbyIntroStage: View {
     @ObservedObject var store: AppStore
@@ -929,7 +935,7 @@ struct NearbyIntroStage: View {
                 point("person.wave.2", "Share Voice IDs so every Mac knows who’s speaking.")
                 point("mic", "Put several Macs’ mics into one shared room meeting.")
                 point("lock", "End-to-end encrypted, never leaves your network.")
-                point("wifi", "macOS will ask to allow Local Network access.")
+                point("wifi", CollabCopy.localNetwork)
             }
 
             Spacer(minLength: 0)

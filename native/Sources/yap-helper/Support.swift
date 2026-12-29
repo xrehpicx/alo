@@ -1006,6 +1006,8 @@ struct DaemonState: Codable, Equatable {
     var hotkeyActive = false
     var paused = false
     var accessibility = false
+    /// Allowed in every app. From macOS 27.3 the user can pick some only.
+    var pasteEverywhere = false
     var microphone = "unknown"
     var error: String?
     var meetingRecording = false
@@ -1431,9 +1433,10 @@ enum History {
         keepsHistory: Bool,
         text: String, raw: String?, audioSeconds: Double, transcribeMs: Double, delivery: String,
         telemetry: HistoryTelemetry? = nil, rawBeforePolish: String? = nil,
-        audio: (() -> DictationAudioStore.Audio?)? = nil, to url: URL = Paths.history
+        audio: (() -> DictationAudioStore.Audio?)? = nil, to url: URL = Paths.history,
+        mayRecord: () -> Bool = { true }
     ) -> String? {
-        guard keepsHistory else { return nil }
+        guard keepsHistory, mayRecord() else { return nil }
         let clip = audio?().flatMap { $0.isEmpty ? nil : $0 }
         let clipName = clip == nil ? nil : DictationAudioStore.newFilename()
         let at = append(

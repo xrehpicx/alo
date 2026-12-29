@@ -12,6 +12,10 @@ enum MeetingCaptureMode: String, Codable, CaseIterable, Sendable {
     /// Captures a single microphone for in-person room meetings (all speakers diarized together).
     case singleMic = "single-mic"
 
+    /// What macOS asks for the first time a call is recorded, and why.
+    static let systemAudioNote =
+        "To record the other side of a call, macOS asks for System Audio Recording. Your mic works without it."
+
     var label: String {
         switch self {
         case .dualChannel: return "Online Call (Mic + System Audio)"

@@ -2,10 +2,10 @@
 
 ## What alo can access
 
-alo needs two macOS permissions:
+alo needs one macOS permission, and offers a second:
 
 - **Microphone.** Audio is captured only while you hold the hotkey or during a hands-free take. It is transcribed in memory. While `history` is on, the audio of each dictation is also kept on this Mac for 24 hours so a take that came out wrong can be heard again, then deleted. With `history` off, while Ambient is on Privacy Mute, or while Ambient is encrypted with Touch ID (`ambientEncryptWithSecureEnclave`), no dictation audio is written to disk; a clip still being encoded when one of these takes effect is discarded.
-- **Accessibility.** Used for four things:
+- **Accessibility** (optional; System & App Protection Override from macOS 27.3). Without it, macOS hands alo only its own shortcuts, and your words are copied for you to paste. With it, four things are possible:
   - Watching for the hotkey with an event tap. alo only reacts to its hotkey, Space while the hotkey is held, and Esc while recording, and does not record other keys.
   - Asking which element has focus, to decide between pasting and copying.
   - Reading the text visible in the front window when you start dictating, to pick out names and terms to listen for (screen context). The text is kept in memory for that one dictation and is never written to disk, logged, or sent anywhere. Turn it off with `yap config set screenContext false`.

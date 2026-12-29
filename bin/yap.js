@@ -413,7 +413,7 @@ function printStatus() {
     ['Status', `${state.paused ? 'off' : (state.phase ?? 'starting')} (pid ${pids[0]})`],
     ['Hotkey', `${config.mode === 'hold' ? 'hold' : 'press'} ${hotkeysOf(state, config).join(' or ')}${state.paused ? ' (off)' : ''}`],
     ['Model', `${state.model ?? config.model}${state.modelReady ? '' : ' (not ready yet)'}`],
-    ['Accessibility', state.accessibility ? 'granted' : 'NOT granted'],
+    ['Pasting', state.accessibility ? 'alo pastes for you' : 'you paste with ⌘V'],
     ['Microphone', state.microphone ?? 'unknown'],
   ]
   for (const [label, value] of rows) console.log(`${label.padEnd(14)} ${value}`)
@@ -423,7 +423,7 @@ function printStatus() {
   }
   const settings = 'System Settings → Privacy & Security'
   if (!state.accessibility) {
-    console.log(`\nThe hotkey and pasting need Accessibility. Enable "alo" under ${settings} → Accessibility.`)
+    console.log(`\nTo have alo paste for you, and to use keys like fn or Right ⌘, allow "alo" under ${settings} → ${pasteAccessPage()}.`)
   }
   if (state.microphone === 'denied') {
     console.log(`\nMicrophone access was denied. Enable "alo" under ${settings} → Microphone.`)
@@ -554,6 +554,13 @@ async function config(args) {
 /** Validates a hotkey with the app and returns its canonical spelling. */
 function checkHotkey(raw) {
   return helperJSON(['check-hotkey', raw], { quiet: true }).hotkey
+}
+
+/** Where macOS keeps the permission to paste into other apps. Renamed in macOS 27.3. */
+function pasteAccessPage() {
+  const version = spawnSync('sw_vers', ['-productVersion'], { encoding: 'utf8' }).stdout ?? ''
+  const [major = 0, minor = 0] = version.trim().split('.').map(Number)
+  return major > 27 || (major === 27 && minor >= 3) ? 'System & App Protection Override' : 'Accessibility'
 }
 
 /** Every hotkey, the main one first: what the running app reports, or else the config. */
@@ -1126,11 +1133,13 @@ function doctor() {
   const state = running ? readJSON(statePath, {}) : {}
   const settings = 'System Settings → Privacy & Security'
   if (running) {
-    check(state.accessibility === true, 'Accessibility permission', `Enable "alo" under ${settings} → Accessibility`)
+    if (state.accessibility !== true) {
+      console.log(`- alo copies, and you paste with ⌘V. To have it paste for you, allow "alo" under ${settings} → ${pasteAccessPage()}`)
+    }
     check(state.paused !== true, 'alo is switched on', 'Switch it on from the menu bar or with `yap on`')
     if (state.paused !== true) {
       const keys = hotkeysOf(state, { ...DEFAULTS, ...readConfig() })
-      check(state.hotkeyActive === true, `${keys.length > 1 ? 'Hotkeys' : 'Hotkey'} ${keys.map((key) => `"${key}"`).join(', ')} ${keys.length > 1 ? 'are' : 'is'} active`, 'Needs the Accessibility permission')
+      check(state.hotkeyActive === true, `${keys.length > 1 ? 'Hotkeys' : 'Hotkey'} ${keys.map((key) => `"${key}"`).join(', ')} ${keys.length > 1 ? 'are' : 'is'} active`, 'Another app may be using it. Choose another shortcut in Settings')
     }
     check(state.microphone === 'granted', 'Microphone permission', `Enable "alo" under ${settings} → Microphone`)
     check(state.modelReady === true, `Model ${state.model} is loaded`, `Currently: ${state.phase}. See \`yap logs\``)

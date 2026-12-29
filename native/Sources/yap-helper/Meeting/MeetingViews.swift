@@ -209,7 +209,7 @@ struct HomeRecordComposerCard: View {
                     }
                     .buttonStyle(MatteButtonStyle(prominent: true))
                     .help(
-                        store.meetingHotkeyDisplay.map { "Start recording a meeting (\($0))" }
+                        store.activeDisplay(store.config.meetingHotkey).map { "Start recording a meeting (\($0))" }
                             ?? "Start recording a meeting (set a shortcut in Settings → Shortcuts)"
                     )
                 }
@@ -239,7 +239,7 @@ struct HomeRecordComposerCard: View {
                     .buttonStyle(ChipButtonStyle(selected: !store.config.meetingCaptureAuto && store.config.meetingCaptureMode == .dualChannel))
                     .lineLimit(1)
                     .fixedSize()
-                    .help("Always captures both your microphone ('You') and all system audio")
+                    .help("Always captures both your microphone ('You') and all system audio. \(MeetingCaptureMode.systemAudioNote)")
 
                     Button(compact ? "Room" : "Room Mic") {
                         store.updateConfig {
@@ -1387,7 +1387,7 @@ struct HomeNotetakerView: View {
                 }
                 .buttonStyle(MatteButtonStyle(prominent: true))
                 .help(
-                    store.meetingHotkeyDisplay.map { "Start recording a meeting (\($0))" }
+                    store.activeDisplay(store.config.meetingHotkey).map { "Start recording a meeting (\($0))" }
                         ?? "Start recording a meeting (set a shortcut in Settings → Shortcuts)"
                 )
             }
@@ -1412,7 +1412,7 @@ struct HomeNotetakerView: View {
                     }
                 }
                 .buttonStyle(ChipButtonStyle(selected: !store.config.meetingCaptureAuto && store.config.meetingCaptureMode == .dualChannel))
-                .help("Always captures both your microphone ('You') and all system audio")
+                .help("Always captures both your microphone ('You') and all system audio. \(MeetingCaptureMode.systemAudioNote)")
 
                 Button("Room Mic") {
                     store.updateConfig {
@@ -3664,7 +3664,7 @@ struct HomeNotetakerView: View {
             Image(systemName: "exclamationmark.triangle.fill")
                 .font(.system(size: 11.5))
                 .foregroundStyle(.orange)
-            Text("Call audio is silent. Grant “System Audio Recording Only” for alo.")
+            Text("Only your mic is recorded. To record the other side of the call too, allow alo under “System Audio Recording Only”.")
                 .font(.system(size: 11))
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 4)

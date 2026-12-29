@@ -62,14 +62,22 @@ enum JournalCLI {
         configURL: URL = Paths.config,
         env: [String: String] = ProcessInfo.processInfo.environment
     ) -> Bool {
-        if isLocked(by: env) { return true }
-        do {
-            guard let saved = SavedLock.parse(try Data(contentsOf: configURL)) else { return true }
-            return saved.lock == .on || saved.mute == .on
-        } catch CocoaError.fileReadNoSuchFile {
-            return false
-        } catch {
-            return true
+        savedLocks(configURL: configURL, env: env).privacy
+    }
+
+    /// The saved Privacy Lock (or Mute) and the saved vault, from one reading of the file. Both are on when it is there and
+    /// cannot be read, or is larger than settings are.
+    static func savedLocks(
+        configURL: URL = Paths.config,
+        env: [String: String] = ProcessInfo.processInfo.environment
+    ) -> (privacy: Bool, vault: Bool) {
+        if isLocked(by: env) { return (true, true) }
+        switch SavedLock.contents(of: configURL) {
+        case .missing: return (false, false)
+        case .refused, .failed: return (true, true)
+        case .data(let data):
+            guard let saved = SavedLock.parse(data) else { return (true, true) }
+            return (saved.lock == .on || saved.mute == .on, saved.vault == .on)
         }
     }
 
@@ -91,7 +99,20 @@ enum JournalCLI {
 
         /// Nil when it cannot be read, or can be read in more than one way.
         static func read(_ url: URL) -> SavedLock? {
-            (try? Data(contentsOf: url)).flatMap(parse)
+            guard case .data(let data) = contents(of: url) else { return nil }
+            return parse(data)
+        }
+
+        /// A normal config is a few KB. One larger than this is never read.
+        private static let maxBytes = 4 * 1024 * 1024
+
+        /// Links are followed: people keep their settings in a dotfiles folder.
+        static func contents(of url: URL) -> NoFollowFile.Contents {
+            // Non-blocking, so a pipe left under the name cannot hang the caller.
+            let file = open(url.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
+            guard file >= 0 else { return errno == ENOENT ? .missing : .failed }
+            defer { close(file) }
+            return NoFollowFile.read(file, maxBytes: maxBytes)
         }
 
         static func parse(_ data: Data) -> SavedLock? {

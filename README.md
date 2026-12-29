@@ -54,10 +54,12 @@ Requires macOS 14+ on Apple Silicon.
 
 Grab the latest Apple Silicon DMG from **[yap.raj.how](https://yap.raj.how)** or the **[GitHub Releases page](https://github.com/xrehpicx/alo/releases/latest)**, drag **alo.app** to **Applications**, and open it.
 
-The DMG bundles the 65M Core ML formatting tagger, the 22M self-repair model, the CED-Tiny sound tagger, and the `yap-mlx` Metal engine inside `alo.app`. During onboarding, alo asks for two permissions and lets you start background downloads for your local speech, mood, noise-cleanup, and MLX models:
+The DMG bundles the 65M Core ML formatting tagger, the 22M self-repair model, the CED-Tiny sound tagger, and the `yap-mlx` Metal engine inside `alo.app`. During onboarding, alo asks for the microphone, offers to paste for you, and lets you start background downloads for your local speech, mood, noise-cleanup, and MLX models:
 
 - **Microphone**, to hear you.
-- **Accessibility**, to notice the hotkey, read screen context when enabled, and paste into the app you are using.
+- **Accessibility** (optional), to paste into the app you are using, notice keys like **fn**, and read screen context when enabled. macOS 27.3 and later call it **System & App Protection Override**, where **Choose Apps** limits it to the apps you pick.
+
+Without the second one, hold **⌃⌥Space** instead, or any shortcut with a regular key. alo copies your words and shows a card in the corner, and you paste them with **⌘V** where you want them.
 
 ### Build from source (CLI)
 
@@ -345,11 +347,11 @@ On the same clips v2 got every technical term right (Redis, Kubernetes, PostgreS
 
 Audio is recorded only while you hold the hotkey (or during a hands-free take). Audio and screen context are processed on your Mac; audio is transcribed in memory and never uploaded. If you pair a [Linux server](docker/yap-server/README.md) of your own, a meeting’s transcript goes to it, sealed, to be given a title and a brief. It keeps nothing, and you can unpair it at any time. Transcripts stay on your Mac in `history.jsonl` unless you turn history off, along with the audio of each dictation for 24 hours (right-click a dictation in History to play it), and quick post-paste corrections are stored locally when edit learning is enabled. alo has no analytics and no account.
 
-The Accessibility permission is used to watch the hotkey, detect focused text fields, read screen context when enabled (skipping focused secure password fields), and paste text. Screen text stays in memory unless `debug` logging is turned on. alo does not log keystrokes. See [SECURITY.md](SECURITY.md).
+The Accessibility permission is optional. It is used to watch the hotkey, detect focused text fields, read screen context when enabled (skipping focused secure password fields), and paste text. Screen text stays in memory unless `debug` logging is turned on. alo does not log keystrokes. See [SECURITY.md](SECURITY.md).
 
 ## Troubleshooting
 
-- **Nothing happens when I hold fn.** Run `yap doctor`. Usually Accessibility is not granted yet, or "Press 🌐 key to" is set to something other than Do Nothing.
+- **Nothing happens when I hold fn.** Run `yap doctor`. **fn** needs the Accessibility permission (System & App Protection Override from macOS 27.3); without it, use **⌃⌥Space**. If it is allowed, check that "Press 🌐 key to" is set to Do Nothing.
 - **macOS asks for permissions again after updating.** Grants are tied to the app's code signature. Builds signed with a Developer ID or Apple Development certificate keep them. Ad-hoc builds (no certificate in your keychain) are asked again after every reinstall.
 - **The text went somewhere else.** Open **Recent Dictations** in the menu bar, or run `yap history`.
 - **A word on screen still comes out wrong.** Run `yap config set debug true`, dictate again, and `yap logs` lists the words alo picked from the screen. If it is there, the transcript was too far from it to be sure; add a replacement for it.

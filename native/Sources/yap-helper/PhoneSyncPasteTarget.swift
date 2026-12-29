@@ -134,7 +134,8 @@ enum PhoneSyncPasteTarget {
         var delivery = config
         delivery.paste = .always
         delivery.autoCopyWhenNoField = false
-        let result = Inserter.deliver(text, config: delivery)
+        let result = Inserter.deliver(
+            text, config: delivery, copiesInstead: false, mayDeliver: { !MacSystemPrivacy.isMacLocked })
         return result.delivery == .pasted || result.delivery == .pastedAndCopied
     }
 }

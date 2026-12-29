@@ -13,12 +13,33 @@ struct MacSystemPrivacy: Equatable, Sendable {
 
     var isClosed: Bool { privacyLocked || vaultLocked || macLocked }
 
+    /// Whether nothing may be dictated. The vault is no lock here, as for a meeting (`MeetingStartGate`):
+    /// it seals Ambient, and a take is not Ambient.
+    var isDictationLocked: Bool { privacyLocked || macLocked }
+
     static let open = MacSystemPrivacy(privacyLocked: false, vaultLocked: false, macLocked: false)
     /// Before anybody could be asked.
     static let closed = MacSystemPrivacy(privacyLocked: true, vaultLocked: true, macLocked: true)
 
     static var isMacLocked: Bool {
         !PhoneSyncPasteTarget.sessionUnlocked(CGSessionCopyCurrentDictionary() as? [String: Any])
+    }
+
+    /// What this app has on, and what is saved: another process may have written the settings, and ones
+    /// that cannot be read are a lock. Read from the disk each time.
+    static func now(
+        isPrivacyMuted: Bool, isVaultOn: Bool, isMacLocked: Bool = Self.isMacLocked,
+        saved: (privacy: Bool, vault: Bool) = JournalCLI.savedLocks()
+    ) -> MacSystemPrivacy {
+        MacSystemPrivacy(
+            privacyLocked: isPrivacyMuted || saved.privacy, vaultLocked: isVaultOn || saved.vault,
+            macLocked: isMacLocked)
+    }
+
+    /// Why nothing is dictated now, in words for the user. Nil when it is.
+    var dictationRefusal: String? {
+        if macLocked { return "This Mac is locked" }
+        return privacyLocked ? "Privacy Mute is on, or alo can’t read its settings" : nil
     }
 }
 

@@ -651,8 +651,20 @@ final class WindowPreviewTests: XCTestCase {
             ("home-first-run", Self.compact, { $0.setHistory([]); $0.pinnedDemoPhase = .waiting }),
             ("home-needs-access", Self.compact, {
                 $0.state.accessibility = false
-                $0.phaseLabel = "Needs Accessibility access"
-                $0.statusColor = .orange
+                $0.hotkeyDisplay = "⌃⌥Space"
+                $0.phaseLabel = "Ready · You paste with ⌘V"
+                $0.statusColor = .green
+            }),
+            ("settings-shortcuts-no-access", CGSize(width: 680, height: 720), {
+                $0.selectedTab = .settings
+                $0.config.hotkeys = ["right_command", "opt+d"]
+                $0.state.accessibility = false
+                $0.hotkeyDisplay = "⌥D"
+            }),
+            ("settings-pasting-no-access", CGSize(width: 680, height: 900), {
+                $0.selectedTab = .settings
+                $0.selectedSettingsCategory = .dictation
+                $0.state.accessibility = false
             }),
             ("home-off", Self.compact, {
                 $0.config.paused = true

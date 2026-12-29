@@ -1490,8 +1490,8 @@ struct AmbientTimelineView: View {
         content.listeningSince = preview?.listeningSince ?? deckSession.listeningSince
         content.previewNow = preview?.now
         content.isRecordingMeeting = store.isRecordingMeeting
-        content.meetingShortcut = store.meetingHotkeyDisplay
-        content.catchUpShortcut = store.recapHotkeyDisplay
+        content.meetingShortcut = store.activeDisplay(store.config.meetingHotkey)
+        content.catchUpShortcut = store.activeDisplay(store.config.recapHotkey)
         content.micSpans = page.todayMoments.map { $0.start...$0.end }
         content.marksToday = page.todayMoments.reduce(0) { $0 + ($1.record.isPinned ? 1 : 0) + $1.record.momentCount }
         // The paired iPhone: its name, and when it last sent something today.

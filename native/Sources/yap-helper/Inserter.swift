@@ -2,6 +2,36 @@ import AppKit
 import ApplicationServices
 import Carbon.HIToolbox
 
+/// What delivering words needs of a clipboard. In tests it is one in memory: a process without a
+/// pasteboard server, such as a build machine's, has an `NSPasteboard` that keeps nothing.
+protocol DeliveryClipboard: AnyObject {
+    var changeCount: Int { get }
+    var pasteboardItems: [NSPasteboardItem]? { get }
+    func string(forType type: NSPasteboard.PasteboardType) -> String?
+    @discardableResult func clearContents() -> Int
+    @discardableResult func writeObjects(_ objects: [NSPasteboardWriting]) -> Bool
+    @discardableResult func declareTypes(_ types: [NSPasteboard.PasteboardType], owner: Any?) -> Int
+}
+
+/// A clipboard of this Mac. `NSPasteboard` hands out nil, against its word, while the pasteboard server
+/// is not there. Messages to it then do nothing, but as a `DeliveryClipboard` itself it would crash.
+final class SystemClipboard: DeliveryClipboard {
+    static let general = SystemClipboard { NSPasteboard.general }
+
+    private let board: () -> NSPasteboard
+
+    init(_ board: @escaping () -> NSPasteboard) { self.board = board }
+
+    var changeCount: Int { board().changeCount }
+    var pasteboardItems: [NSPasteboardItem]? { board().pasteboardItems }
+    func string(forType type: NSPasteboard.PasteboardType) -> String? { board().string(forType: type) }
+    @discardableResult func clearContents() -> Int { board().clearContents() }
+    @discardableResult func writeObjects(_ objects: [NSPasteboardWriting]) -> Bool { board().writeObjects(objects) }
+    @discardableResult func declareTypes(_ types: [NSPasteboard.PasteboardType], owner: Any?) -> Int {
+        board().declareTypes(types, owner: owner)
+    }
+}
+
 /// Puts transcribed text where the user is typing, or on the clipboard when they are not.
 enum Inserter {
     enum Focus: String {
@@ -28,6 +58,34 @@ enum Inserter {
         case liveTyped = "live_typed"
         /// Live dictation was held on focus loss and parked waiting for the user to return.
         case parked = "parked"
+        /// Something was locked: the words went nowhere, and the clipboard is as it was.
+        case withheld
+    }
+
+    /// What a delivery works with. Replaced in tests, so that they touch neither the user's clipboard
+    /// nor the app in front.
+    struct Desk {
+        var pasteboard: any DeliveryClipboard
+        /// The app in front and its focused element.
+        var target: () -> FocusSnapshot?
+        /// Only which app is in front: asked right before ⌘V, where every moment counts.
+        var frontApp: () -> (pid: pid_t, bundleID: String?)?
+        var allows: (_ bundleID: String?) -> Bool
+        var focus: (FocusSnapshot?) -> Focus
+        var pressPaste: () -> Void
+
+        static var live: Desk {
+            Desk(
+                pasteboard: SystemClipboard.general, target: captureFocusSnapshot,
+                frontApp: { NSWorkspace.shared.frontmostApplication.map { ($0.processIdentifier, $0.bundleIdentifier) } },
+                allows: { PasteAccess.allows($0) },
+                focus: { Inserter.focus(for: $0?.element, bundleID: $0?.bundleID) },
+                pressPaste: { postKey(keyCodeForV(), flags: .maskCommand) })
+        }
+
+        fileprivate func isInFront(_ snapshot: FocusSnapshot) -> Bool {
+            frontApp().map { $0.pid == snapshot.pid && $0.bundleID == snapshot.bundleID } ?? false
+        }
     }
 
     static let textRoles: Set<String> = [
@@ -59,14 +117,16 @@ enum Inserter {
         let targetSnapshot: FocusSnapshot?
         fileprivate let pasteboardSnapshot: PasteboardSnapshot?
         let initialChangeCount: Int
+        fileprivate let pasteboard: any DeliveryClipboard
         fileprivate var armedText: String?
         fileprivate var armedChangeCount: Int?
         fileprivate var armedOwner: PromisedPasteOwner?
 
         fileprivate init(
             trusted: Bool, focus: Focus, targetSnapshot: FocusSnapshot?,
-            pasteboardSnapshot: PasteboardSnapshot?, initialChangeCount: Int
+            pasteboardSnapshot: PasteboardSnapshot?, initialChangeCount: Int, pasteboard: any DeliveryClipboard
         ) {
+            self.pasteboard = pasteboard
             self.trusted = trusted
             self.focus = focus
             self.targetSnapshot = targetSnapshot
@@ -87,7 +147,7 @@ enum Inserter {
         case .clipboard: return .none
         case .always: return .text
         case .auto:
-            guard AXIsProcessTrusted() else { return .none }
+            guard PasteAccess.allows(snapshot?.bundleID) else { return .none }
             return focus(for: snapshot?.element, bundleID: snapshot?.bundleID)
         }
     }
@@ -103,19 +163,19 @@ enum Inserter {
 
     /// Captures AX focus + clipboard snapshot at `keyDown` (off the key-up latency path).
     /// Must be called on the main thread.
-    static func prepare(config: Config) -> PreparedDelivery {
-        let pasteboard = NSPasteboard.general
+    static func prepare(config: Config, desk: Desk = .live) -> PreparedDelivery {
+        let pasteboard = desk.pasteboard
         // If a prior dictation's clipboard restore is still in flight, inherit its original
         // snapshot instead of prematurely restoring the old clipboard while an app may still paste.
         let inheritedSnapshot = PromisedPasteCoordinator.claimPendingSnapshot(for: pasteboard)
-        let trusted = AXIsProcessTrusted()
-        let snapshot = captureFocusSnapshot()
+        let snapshot = desk.target()
+        let trusted = desk.allows(snapshot?.bundleID)
 
         let resolvedFocus: Focus
         switch config.paste {
         case .clipboard: resolvedFocus = .none
         case .always: resolvedFocus = .text
-        case .auto: resolvedFocus = trusted ? focus(for: snapshot?.element, bundleID: snapshot?.bundleID) : .none
+        case .auto: resolvedFocus = trusted ? desk.focus(snapshot) : .none
         }
 
         let initialChangeCount = pasteboard.changeCount
@@ -127,7 +187,7 @@ enum Inserter {
 
         return PreparedDelivery(
             trusted: trusted, focus: resolvedFocus, targetSnapshot: snapshot,
-            pasteboardSnapshot: pbSnapshot, initialChangeCount: initialChangeCount)
+            pasteboardSnapshot: pbSnapshot, initialChangeCount: initialChangeCount, pasteboard: pasteboard)
     }
 
     /// Pre-stages `text` onto the transient pasteboard during a speculative pre-flush while the
@@ -136,12 +196,12 @@ enum Inserter {
     @discardableResult
     static func preArm(
         _ text: String, prepared: PreparedDelivery, config: Config, pressReturn: Bool = false,
-        preformattedPasteText: String? = nil
+        preformattedPasteText: String? = nil, desk: Desk = .live, mayDeliver: () -> Bool
     ) -> Bool {
         guard !text.isEmpty, prepared.trusted, prepared.focus != .none else { return false }
-        guard sameFrontmostApp(as: prepared.targetSnapshot) else { return false }
+        guard let target = prepared.targetSnapshot, desk.isInFront(target) else { return false }
 
-        let pasteboard = NSPasteboard.general
+        let pasteboard = prepared.pasteboard
         let currentCount = pasteboard.changeCount
         let untouched = (currentCount == prepared.initialChangeCount)
             || (prepared.armedChangeCount != nil && currentCount == prepared.armedChangeCount)
@@ -154,6 +214,7 @@ enum Inserter {
         // Always materialize the string eagerly in pboard so busy Electron/Chromium apps never
         // stall waiting on a lazy promise callback and never race with premature restore.
         prepared.armedOwner = nil
+        guard mayDeliver() else { return false }
         write(pasted, to: pasteboard, transient: prepared.pasteboardSnapshot != nil)
         prepared.armedText = pasted
         prepared.armedChangeCount = pasteboard.changeCount
@@ -161,19 +222,27 @@ enum Inserter {
     }
 
     /// Restores the snapshotted clipboard if `preArm()` wrote speculative text for a take that was
-    /// cancelled (`Esc`), paused, or produced empty text.
+    /// cancelled (`Esc`), paused, locked, or produced empty text. Without a snapshot it is left empty:
+    /// the words of a take that never was do not stay behind.
     static func disarm(_ prepared: PreparedDelivery?) {
         guard let prepared, let armedCount = prepared.armedChangeCount else { return }
         let owner = prepared.armedOwner
         prepared.armedText = nil
         prepared.armedChangeCount = nil
         prepared.armedOwner = nil
-        let pasteboard = NSPasteboard.general
-        guard !(owner?.ownershipLost ?? false), pasteboard.changeCount == armedCount else { return }
-        if let snapshot = prepared.pasteboardSnapshot {
-            snapshot.restore(to: pasteboard)
-        }
+        guard !(owner?.ownershipLost ?? false) else { return }
+        takeBack(armedCount, from: prepared.pasteboard, snapshot: prepared.pasteboardSnapshot)
     }
+
+    /// Takes alo's words off the clipboard, unless somebody else has written to it since.
+    private static func takeBack(_ changeCount: Int, from pasteboard: any DeliveryClipboard, snapshot: PasteboardSnapshot?) {
+        guard pasteboard.changeCount == changeCount else { return }
+        if let snapshot { snapshot.restore(to: pasteboard) } else { pasteboard.clearContents() }
+    }
+
+    /// Something was locked. The earlier clipboard comes back now and not in a moment, and no Return
+    /// follows a paste any more.
+    static func privacyClosed() { PromisedPasteCoordinator.privacyClosed() }
 
     /// Pastes or copies `text`. With `pressReturn`, a pasted message is also sent — but only if
     /// focus is still on the captured target app and element (never into a switched app/chat).
@@ -188,7 +257,7 @@ enum Inserter {
     static func performAction(
         _ action: PostPasteAction, expectedFocus: FocusSnapshot? = nil
     ) -> Bool {
-        guard AXIsProcessTrusted() else { return false }
+        guard PasteAccess.allows(NSWorkspace.shared.frontmostApplication?.bundleIdentifier) else { return false }
         if let expectedFocus, !matchesFocusSnapshot(expectedFocus) {
             Log.info("voice command suppressed: focus moved before action")
             return false
@@ -233,36 +302,67 @@ enum Inserter {
         }
     }
 
+    /// What became of a take. `awaitsPaste`: it was copied because alo could not paste it, so the
+    /// user has to be told.
+    typealias Outcome = (delivery: Delivery, sent: Bool, awaitsPaste: Bool)
+
+    /// `mayDeliver` is asked again right before the clipboard is written and right before ⌘V, and so is
+    /// whether alo may paste into the app in front, and whether that is still the one the take ended in.
+    /// With `copiesInstead` false nothing is left on the clipboard when alo cannot paste.
     static func deliver(
         _ text: String, config: Config, pressReturn: Bool = false,
         postPasteAction: PostPasteAction? = nil,
         preformattedPasteText: String? = nil,
         targetSnapshot: FocusSnapshot? = nil, prepared: PreparedDelivery? = nil,
+        copiesInstead: Bool = true, desk: Desk = .live, mayDeliver: @escaping () -> Bool,
         onUnknownOutcome: ((Delivery) -> Void)? = nil
-    ) -> (delivery: Delivery, sent: Bool) {
-        let pasteboard = NSPasteboard.general
+    ) -> Outcome {
+        let pasteboard = desk.pasteboard
         let effectiveTarget = targetSnapshot ?? prepared?.targetSnapshot
-        let sameApp = prepared != nil && sameFrontmostApp(as: prepared?.targetSnapshot)
-        let trusted = sameApp ? prepared!.trusted : AXIsProcessTrusted()
+        let front = desk.frontApp()
+        func isStillInFront() -> Bool {
+            let now = desk.frontApp()
+            return now?.pid == front?.pid && now?.bundleID == front?.bundleID
+        }
+        let hasMoved = effectiveTarget.map { $0.pid != front?.pid || $0.bundleID != front?.bundleID } ?? false
+        // Asked anew, whatever it was when the take began.
+        let isAllowed = desk.allows(front?.bundleID)
+        let trusted = isAllowed && !hasMoved
 
+        func withhold() -> Outcome {
+            disarm(prepared)
+            return (.withheld, false, false)
+        }
+        func copyInstead(awaitsPaste: Bool) -> Outcome {
+            disarm(prepared)
+            guard mayDeliver() else { return (.withheld, false, false) }
+            write(text, to: pasteboard, transient: false)
+            return (.copied, false, awaitsPaste)
+        }
+        guard mayDeliver() else { return withhold() }
+
+        // What was found out at `keyDown` counts only if alo might paste there then as well.
+        let known = prepared.flatMap { prepared in
+            prepared.trusted && prepared.targetSnapshot.map(desk.isInFront) == true ? prepared : nil
+        }
         let focus: Focus
-        if sameApp, let prepared {
-            focus = prepared.focus
+        if let known {
+            focus = known.focus
         } else {
             switch config.paste {
             case .clipboard: focus = .none
             case .always: focus = .text
-            case .auto: focus = trusted ? self.focus() : .none
+            case .auto: focus = trusted ? desk.focus(desk.target()) : .none
             }
         }
 
         guard trusted, focus != .none else {
-            disarm(prepared)
-            if config.paste == .clipboard || config.autoCopyWhenNoField {
-                write(text, to: pasteboard, transient: false)
-                return (.copied, false)
+            // Where alo may not paste, the clipboard is the only way the words get anywhere.
+            if copiesInstead, !trusted || config.paste == .clipboard || config.autoCopyWhenNoField {
+                return copyInstead(awaitsPaste: !isAllowed || (hasMoved && config.paste != .clipboard))
             }
-            return (.notInserted, false)
+            disarm(prepared)
+            return (.notInserted, false, false)
         }
 
         let requestedAction: PostPasteAction? = postPasteAction ?? (pressReturn ? .pressReturn : nil)
@@ -274,6 +374,21 @@ enum Inserter {
         let suppressesTrailing = effectiveAction?.action.suppressesTrailingSpace ?? false
         let pasted = preformattedPasteText ?? (config.trailingSpace && !suppressesTrailing ? text + " " : text)
 
+        /// The words are on the clipboard and ⌘V is next: the last moment at which it can be left out.
+        func refusal(changeCount: Int, snapshot: PasteboardSnapshot?) -> Outcome? {
+            guard mayDeliver() else {
+                takeBack(changeCount, from: pasteboard, snapshot: snapshot)
+                return (.withheld, false, false)
+            }
+            guard !isStillInFront() || !desk.allows(front?.bundleID) else { return nil }
+            guard copiesInstead else {
+                takeBack(changeCount, from: pasteboard, snapshot: snapshot)
+                return (.notInserted, false, false)
+            }
+            write(text, to: pasteboard, transient: false)
+            return (.copied, false, true)
+        }
+
         // Ambiguous focus (e.g. non-text browser/Electron/desktop window vs terminal):
         // Probe with a promised pasteboard + Cmd+V so we know for certain whether the frontmost
         // app actually consumed the paste instead of silently dropping it.
@@ -282,7 +397,7 @@ enum Inserter {
             let snapshot: PasteboardSnapshot?
             if let inheritedSnapshot {
                 snapshot = inheritedSnapshot
-            } else if let prepared,
+            } else if let prepared, prepared.trusted,
                 (pasteboard.changeCount == prepared.initialChangeCount
                     || (prepared.armedChangeCount != nil && pasteboard.changeCount == prepared.armedChangeCount))
             {
@@ -290,15 +405,20 @@ enum Inserter {
             } else {
                 snapshot = PasteboardSnapshot(pasteboard)
             }
+            guard mayDeliver() else {
+                inheritedSnapshot?.restore(to: pasteboard)
+                return withhold()
+            }
             prepared?.armedText = nil
             prepared?.armedChangeCount = nil
             prepared?.armedOwner = nil
 
-            let owner = PromisedPasteOwner(text: pasted)
+            let owner = PromisedPasteOwner(text: pasted, mayDeliver: mayDeliver)
             owner.publish(to: pasteboard)
             let changeCount = pasteboard.changeCount
+            if let refused = refusal(changeCount: changeCount, snapshot: snapshot) { return refused }
             owner.markInjected()
-            postKey(keyCodeForV(), flags: .maskCommand)
+            desk.pressPaste()
 
             let expectedFocus = effectiveAction != nil ? (effectiveTarget ?? captureFocusSnapshot()) : nil
             PromisedPasteCoordinator.trackUnknownProbe(
@@ -311,8 +431,9 @@ enum Inserter {
                 autoCopyWhenNoField: config.autoCopyWhenNoField,
                 postPasteAction: effectiveAction,
                 expectedFocus: expectedFocus,
+                mayDeliver: mayDeliver,
                 onOutcome: onUnknownOutcome)
-            return (.probing, effectiveAction != nil)
+            return (.probing, effectiveAction != nil, false)
         }
 
         let restore = focus == .text && config.restoreClipboard
@@ -320,7 +441,7 @@ enum Inserter {
         // Fast path 1: Pre-Armed clipboard already contains the exact materialized payload (~0.064 ms total!).
         let snapshot: PasteboardSnapshot?
         let changeCount: Int
-        if sameApp, let prepared,
+        if let prepared = known,
             prepared.armedText == pasted,
             let armedCount = prepared.armedChangeCount,
             pasteboard.changeCount == armedCount,
@@ -338,13 +459,17 @@ enum Inserter {
             // Fast path 2: Reuse keyDown clipboard snapshot if clipboard wasn't modified mid-take.
             if restore, let inheritedSnapshot {
                 snapshot = inheritedSnapshot
-            } else if let prepared, restore,
+            } else if let prepared, prepared.trusted, restore,
                 (pasteboard.changeCount == prepared.initialChangeCount
                     || (prepared.armedChangeCount != nil && pasteboard.changeCount == prepared.armedChangeCount))
             {
                 snapshot = prepared.pasteboardSnapshot
             } else {
                 snapshot = restore ? PasteboardSnapshot(pasteboard) : nil
+            }
+            guard mayDeliver() else {
+                inheritedSnapshot?.restore(to: pasteboard)
+                return withhold()
             }
             prepared?.armedText = nil
             prepared?.armedChangeCount = nil
@@ -356,7 +481,8 @@ enum Inserter {
             changeCount = pasteboard.changeCount
         }
 
-        postKey(keyCodeForV(), flags: .maskCommand)
+        if let refused = refusal(changeCount: changeCount, snapshot: snapshot) { return refused }
+        desk.pressPaste()
 
         let expectedFocus = effectiveAction != nil ? (effectiveTarget ?? captureFocusSnapshot()) : nil
         if let snapshot {
@@ -368,13 +494,15 @@ enum Inserter {
                 changeCount: changeCount,
                 snapshot: snapshot,
                 postPasteAction: effectiveAction,
-                expectedFocus: expectedFocus)
-            return (.pasted, effectiveAction != nil)
+                expectedFocus: expectedFocus,
+                mayDeliver: mayDeliver)
+            return (.pasted, effectiveAction != nil, false)
         }
 
         if let effectiveAction {
             // Non-restoring paste: give target app time to insert before post-paste action.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) {
+                guard mayDeliver() else { return }
                 if let expectedFocus, !matchesFocusSnapshot(expectedFocus) {
                     Log.info("auto-action suppressed: focus moved before action")
                     return
@@ -382,15 +510,10 @@ enum Inserter {
                 _ = dispatchAction(effectiveAction)
             }
         }
-        return (.pastedAndCopied, effectiveAction != nil)
+        return (.pastedAndCopied, effectiveAction != nil, false)
     }
 
     // MARK: - Accessibility
-
-    private static func sameFrontmostApp(as snapshot: FocusSnapshot?) -> Bool {
-        guard let snapshot, let front = NSWorkspace.shared.frontmostApplication else { return false }
-        return front.processIdentifier == snapshot.pid
-    }
 
     private static func focus(for element: AXUIElement?, bundleID: String? = nil) -> Focus {
         guard let element else {
@@ -432,7 +555,7 @@ enum Inserter {
     /// Dictation may safely send bare keystrokes. NEVER trusts `config.paste == .always` without
     /// positive proof, and NEVER allows `AXSecureTextField` or `.unknown` focus.
     static func liveTypingFocusSignals(for snapshot: FocusSnapshot?, config: Config) -> LiveTypingFocusSignals {
-        let trusted = AXIsProcessTrusted()
+        let trusted = PasteAccess.allows(snapshot?.bundleID)
         guard trusted, let snapshot else {
             return LiveTypingFocusSignals(
                 axTrusted: trusted,
@@ -566,12 +689,14 @@ enum Inserter {
         private(set) var injectedAt: TimeInterval?
         private(set) var receiptAfterInjection = false
         var onTextReceipt: (() -> Void)?
+        private let mayDeliver: () -> Bool
 
-        init(text: String) {
+        init(text: String, mayDeliver: @escaping () -> Bool) {
             self.text = text
+            self.mayDeliver = mayDeliver
         }
 
-        func publish(to pasteboard: NSPasteboard) {
+        func publish(to pasteboard: any DeliveryClipboard) {
             let types = [NSPasteboard.PasteboardType.string] + Inserter.concealmentTypes
             pasteboard.declareTypes(types, owner: self)
         }
@@ -582,6 +707,8 @@ enum Inserter {
 
         @objc func pasteboard(_ sender: NSPasteboard, provideDataForType type: NSPasteboard.PasteboardType) {
             if type == .string {
+                // Promised before the lock, asked for after it.
+                guard mayDeliver() else { return }
                 sender.setString(text, forType: .string)
                 if injectedAt != nil {
                     receiptAfterInjection = true
@@ -615,11 +742,12 @@ enum Inserter {
 
         private final class Pending {
             let owner: PromisedPasteOwner?
-            let pasteboard: NSPasteboard
+            let pasteboard: any DeliveryClipboard
             let changeCount: Int
             let mode: Mode
             let postPasteAction: PostPasteAction?
             let expectedFocus: FocusSnapshot?
+            let mayDeliver: () -> Bool
             let injectedAt: TimeInterval
             var settled = false
             var returnSent = false
@@ -628,9 +756,11 @@ enum Inserter {
             var returnWork: DispatchWorkItem?
 
             init(
-                owner: PromisedPasteOwner?, pasteboard: NSPasteboard, changeCount: Int,
-                mode: Mode, postPasteAction: PostPasteAction?, expectedFocus: FocusSnapshot?
+                owner: PromisedPasteOwner?, pasteboard: any DeliveryClipboard, changeCount: Int,
+                mode: Mode, postPasteAction: PostPasteAction?, expectedFocus: FocusSnapshot?,
+                mayDeliver: @escaping () -> Bool = { true }
             ) {
+                self.mayDeliver = mayDeliver
                 self.owner = owner
                 self.pasteboard = pasteboard
                 self.changeCount = changeCount
@@ -652,6 +782,13 @@ enum Inserter {
 
         private static var current: Pending?
 
+        static func privacyClosed() {
+            guard let pending = current else { return }
+            pending.returnSent = true
+            pending.returnWork?.cancel()
+            settle(pending)
+        }
+
         static func flushPending() {
             guard let pending = current else { return }
             settle(pending)
@@ -661,7 +798,7 @@ enum Inserter {
         /// (preventing back-to-back dictations from putting an old image back while the first paste
         /// is still being read by a busy Electron app). Returns the original user clipboard snapshot
         /// if the pasteboard is still untouched since Yap wrote it.
-        static func claimPendingSnapshot(for pasteboard: NSPasteboard) -> PasteboardSnapshot? {
+        static func claimPendingSnapshot(for pasteboard: any DeliveryClipboard) -> PasteboardSnapshot? {
             guard let pending = current, !pending.settled else { return nil }
             pending.settled = true
             pending.settleWork?.cancel()
@@ -688,19 +825,20 @@ enum Inserter {
         /// Tracks an eagerly materialized `.text` paste, restoring the user's previous clipboard
         /// after `minRestoreHoldSeconds` (and firing any `postPasteAction` after 160 ms).
         static func trackEagerRestore(
-            pasteboard: NSPasteboard, changeCount: Int,
-            snapshot: PasteboardSnapshot, postPasteAction: PostPasteAction?, expectedFocus: FocusSnapshot?
+            pasteboard: any DeliveryClipboard, changeCount: Int,
+            snapshot: PasteboardSnapshot, postPasteAction: PostPasteAction?, expectedFocus: FocusSnapshot?,
+            mayDeliver: @escaping () -> Bool = { true }
         ) {
             flushPending()
             let pending = Pending(
                 owner: nil, pasteboard: pasteboard, changeCount: changeCount,
                 mode: .restoreAfterPaste(snapshot: snapshot),
-                postPasteAction: postPasteAction, expectedFocus: expectedFocus)
+                postPasteAction: postPasteAction, expectedFocus: expectedFocus, mayDeliver: mayDeliver)
             current = pending
 
             if let action = postPasteAction {
                 let rw = DispatchWorkItem { [weak pending] in
-                    guard let pending, !pending.returnSent else { return }
+                    guard let pending, !pending.returnSent, pending.mayDeliver() else { return }
                     pending.returnSent = true
                     if let expected = pending.expectedFocus, !Inserter.matchesFocusSnapshot(expected) {
                         Log.info("auto-action suppressed: focus moved before action")
@@ -722,7 +860,7 @@ enum Inserter {
         }
 
         static func track(
-            owner: PromisedPasteOwner, pasteboard: NSPasteboard, changeCount: Int,
+            owner: PromisedPasteOwner, pasteboard: any DeliveryClipboard, changeCount: Int,
             snapshot: PasteboardSnapshot, postPasteAction: PostPasteAction?, expectedFocus: FocusSnapshot?
         ) {
             flushPending()
@@ -738,7 +876,7 @@ enum Inserter {
                 if let action = pending.postPasteAction, !pending.returnSent {
                     pending.returnWork?.cancel()
                     let rw = DispatchWorkItem { [weak pending] in
-                        guard let pending, !pending.returnSent else { return }
+                        guard let pending, !pending.returnSent, pending.mayDeliver() else { return }
                         pending.returnSent = true
                         if let expected = pending.expectedFocus, !Inserter.matchesFocusSnapshot(expected) {
                             Log.info("auto-action suppressed: focus moved before action")
@@ -764,7 +902,7 @@ enum Inserter {
             // Fallback action timer if target app does not trigger a lazy receipt cleanly.
             if let action = postPasteAction {
                 let rw = DispatchWorkItem { [weak pending] in
-                    guard let pending, !pending.returnSent else { return }
+                    guard let pending, !pending.returnSent, pending.mayDeliver() else { return }
                     pending.returnSent = true
                     if let expected = pending.expectedFocus, !Inserter.matchesFocusSnapshot(expected) {
                         Log.info("auto-action suppressed: focus moved before action")
@@ -787,7 +925,7 @@ enum Inserter {
 
         static func trackUnknownProbe(
             owner: PromisedPasteOwner,
-            pasteboard: NSPasteboard,
+            pasteboard: any DeliveryClipboard,
             changeCount: Int,
             snapshot: PasteboardSnapshot?,
             rawText: String,
@@ -795,6 +933,7 @@ enum Inserter {
             autoCopyWhenNoField: Bool,
             postPasteAction: PostPasteAction?,
             expectedFocus: FocusSnapshot?,
+            mayDeliver: @escaping () -> Bool,
             onOutcome: ((Delivery) -> Void)?
         ) {
             flushPending()
@@ -810,7 +949,8 @@ enum Inserter {
                     onOutcome: onOutcome
                 ),
                 postPasteAction: postPasteAction,
-                expectedFocus: expectedFocus
+                expectedFocus: expectedFocus,
+                mayDeliver: mayDeliver
             )
             current = pending
 
@@ -819,7 +959,7 @@ enum Inserter {
                 if let action = pending.postPasteAction, !pending.returnSent {
                     pending.returnWork?.cancel()
                     let rw = DispatchWorkItem { [weak pending] in
-                        guard let pending, !pending.returnSent else { return }
+                        guard let pending, !pending.returnSent, pending.mayDeliver() else { return }
                         pending.returnSent = true
                         if let expected = pending.expectedFocus, !Inserter.matchesFocusSnapshot(expected) {
                             Log.info("auto-action suppressed: focus moved before action")
@@ -870,7 +1010,11 @@ enum Inserter {
                     snapshot.restore(to: pending.pasteboard)
                 }
             case .unknownProbe(let snapshot, let rawText, let restoreOnPaste, let autoCopyWhenNoField, let onOutcome):
-                if pending.owner?.receiptAfterInjection == true {
+                if !pending.mayDeliver() {
+                    pending.returnWork?.cancel()
+                    if stillOurs { Inserter.takeBack(pending.changeCount, from: pending.pasteboard, snapshot: snapshot) }
+                    onOutcome?(pending.owner?.receiptAfterInjection == true ? .pasted : .withheld)
+                } else if pending.owner?.receiptAfterInjection == true {
                     if restoreOnPaste, stillOurs, let snapshot {
                         snapshot.restore(to: pending.pasteboard)
                     } else if !restoreOnPaste, stillOurs, let owner = pending.owner {
@@ -901,14 +1045,14 @@ enum Inserter {
     }
 
     static func copyPlainText(_ text: String, transient: Bool = false) {
-        write(text, to: NSPasteboard.general, transient: transient)
+        write(text, to: SystemClipboard.general, transient: transient)
     }
 
     static func capturePasteboardSnapshot() -> PasteboardSnapshot? {
-        PasteboardSnapshot(NSPasteboard.general)
+        PasteboardSnapshot(SystemClipboard.general)
     }
 
-    private static func write(_ text: String, to pasteboard: NSPasteboard, transient: Bool) {
+    private static func write(_ text: String, to pasteboard: any DeliveryClipboard, transient: Bool) {
         let item = NSPasteboardItem()
         item.setString(text, forType: .string)
         if transient {
@@ -943,7 +1087,7 @@ enum Inserter {
 
         /// Returns nil when the clipboard contains promised/oversized payloads that would stall
         /// synchronous materialization; callers then skip restoration and leave dictation on clipboard.
-        init?(_ pasteboard: NSPasteboard) {
+        init?(_ pasteboard: any DeliveryClipboard) {
             let rawItems = pasteboard.pasteboardItems ?? []
             var totalBytes = 0
             var captured: [[NSPasteboard.PasteboardType: Data]] = []
@@ -970,7 +1114,7 @@ enum Inserter {
             self.items = captured
         }
 
-        func restore(to pasteboard: NSPasteboard) {
+        func restore(to pasteboard: any DeliveryClipboard) {
             pasteboard.clearContents()
             let restored = items.map { contents -> NSPasteboardItem in
                 let item = NSPasteboardItem()
@@ -987,7 +1131,7 @@ enum Inserter {
     /// Send only a paste, never an action. The caller must independently verify the landed text.
     @MainActor
     static func pasteLiveSelection(_ text: String, pid: pid_t, verified: () -> Bool) -> Bool {
-        let board = NSPasteboard.general
+        let board = SystemClipboard.general
         let snapshot = PromisedPasteCoordinator.claimPendingSnapshot(for: board) ?? PasteboardSnapshot(board)
         let key = keyCodeForV()
         guard verified() else { return false }
@@ -1018,7 +1162,7 @@ enum Inserter {
     /// Nil when the clipboard did not take the text: a paste would paste something else. When another
     /// app has written to it since, the answer is one that is not current.
     @MainActor
-    static func loadClipboard(_ text: String, board: NSPasteboard = .general) -> LoadedClipboard? {
+    static func loadClipboard(_ text: String, board: any DeliveryClipboard = SystemClipboard.general) -> LoadedClipboard? {
         let snapshot = PromisedPasteCoordinator.claimPendingSnapshot(for: board) ?? PasteboardSnapshot(board)
         write(text, to: board, transient: snapshot != nil)
         let count = board.changeCount

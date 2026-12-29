@@ -7,7 +7,7 @@ struct MakimaSettingsSection: View {
 
     private var guidance: String {
         if !store.config.ambientEnabled { return "Turn on Ambient to use voice commands." }
-        if !store.state.accessibility { return "Allow alo in System Settings → Privacy & Security → Accessibility." }
+        if !store.state.accessibility { return "Allow alo in System Settings → Privacy & Security → \(PasteAccess.pageName())." }
         if !store.state.modelReady { return "Waiting for the local dictation model." }
         if !store.ambientSnapshot.isActivelyListening || !store.ambientSnapshot.activeMutedPeers.isEmpty {
             return "Voice commands are paused until Ambient can listen again."

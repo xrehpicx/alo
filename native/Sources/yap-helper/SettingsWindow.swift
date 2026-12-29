@@ -271,6 +271,8 @@ final class AppStore: ObservableObject {
     /// The latest take, kept only in memory so the window can show it landing.
     @Published var lastDictation: LastDictation?
     @Published var hotkeyDisplay: String = "fn"
+    /// The one that works in every app, also where alo may not paste.
+    @Published var plainHotkeyDisplay: String = "⌃⌥Space"
     @Published var hotkeyIsModifierOnly: Bool = true
     @Published var hotkeyError: String? = nil
     @Published var modelCacheStamp: Int = 0
@@ -2497,6 +2499,22 @@ final class AppStore: ObservableObject {
         updateConfig { $0.speakImageHotkey = nil }
     }
 
+    /// How much the user allows alo to do in other apps.
+    var appControl: PasteAccess.Scope {
+        PasteAccess.Scope(isTrusted: state.accessibility, isEverywhere: state.pasteEverywhere)
+    }
+
+    /// Asks macOS to list alo, and opens the page where the user allows it.
+    func allowAppControl() {
+        onRequestAccessibility?()
+        onOpenSystemSettings?(PasteAccess.settingsPane)
+    }
+
+    /// A shortcut to name in a menu or a hint: nil while it does nothing, for want of paste access.
+    func activeDisplay(_ raw: String?, needsAccess: Bool = false) -> String? {
+        HotkeySpec.activeDisplayName(raw, hasAccess: state.accessibility, needsAccess: needsAccess)
+    }
+
     private static func optionalHotkeyDisplay(_ raw: String?) -> String? {
         guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
         return (try? HotkeySpec.parse(raw))?.displayName ?? raw
@@ -2602,10 +2620,11 @@ final class AppStore: ObservableObject {
     }
 
     /// macOS is set to do something else with fn, which would fire alongside Yap.
-    var fnKeyConflict: Bool { usesFnKey && !fnKeyFree }
+    /// Without paste access fn is not a hotkey, whatever macOS does with it.
+    var fnKeyConflict: Bool { state.accessibility && usesFnKey && !fnKeyFree }
 
     var needsPermission: Bool {
-        !state.accessibility || state.microphone != "granted" || fnKeyConflict
+        state.microphone != "granted" || fnKeyConflict
     }
 
     /// True when the window is focused on a live or saved meeting page, so the global tab bar
@@ -3997,7 +4016,8 @@ private struct StatusLabel: View {
     /// The same news in a word or two, for the corner of a narrow window.
     static func shortLabel(_ label: String) -> String {
         switch label {
-        case "Needs Accessibility access": return "Needs access"
+        case "Ready · You paste with ⌘V": return "Ready"
+        case "Shortcut not available": return "No shortcut"
         case "Needs microphone access": return "Needs mic"
         case "Model failed to load": return "Model error"
         case "Finalizing Meeting…": return "Finalizing…"
@@ -4355,7 +4375,7 @@ private struct OnboardingView: View {
     private var headline: String {
         switch step {
         case 0: return "Your Mac just\nlearned to listen"
-        case 1: return store.needsPermission ? "Two quick\npermissions" : "You’re\nall set"
+        case 1: return store.needsPermission ? "One quick\npermission" : "You’re\nall set"
         case modelsStep: return "Local AI Pack\n& Storage"
         case nearbyStep: return "Nearby alo,\nright here"
         case yapperStep: return "Your card,\nfor people you meet"
@@ -4371,9 +4391,9 @@ private struct OnboardingView: View {
                 + "Transcribed on this Mac in about 50 ms."
         case 1:
             return store.needsPermission
-                ? "Accessibility lets alo notice your key and paste for you. "
-                    + "The microphone is only on while you hold the key."
-                : "alo can hear your key and your voice. Nothing you say leaves this Mac."
+                ? "alo needs the microphone, and it is only on while you hold the key. "
+                    + "Let alo paste for you too, or paste with ⌘V yourself."
+                : "alo can hear you. Nothing you say leaves this Mac."
         case modelsStep:
             return "Pick the local AI pack that fits your Mac. Downloads run quietly in the "
                 + "background — you can start dictating right away and switch tiers anytime."
@@ -4387,6 +4407,10 @@ private struct OnboardingView: View {
             return "Dictate, read selected text aloud, record meetings, and bookmark moments "
                 + "without leaving your app. Keep the defaults or click any shortcut to change it."
         default:
+            if !store.state.accessibility {
+                return "Try it now. Let go, then press ⌘V where you want your words. "
+                    + "Double-tap the shortcut to keep talking hands-free."
+            }
             return "Try it now. Let go and your words land at the cursor. "
                 + "Double-tap the key, or tap Space while holding it, to keep talking hands-free."
         }
@@ -4439,7 +4463,10 @@ private struct OnboardingView: View {
                 case modelsStep: OnboardingModelsStage(store: store).transition(.opacity)
                 case nearbyStep: NearbyIntroStage(store: store).transition(.opacity)
                 case yapperStep: OnboardingYapperStage(store: store) { store.onboardingStep = yapperStep + 1 }.transition(.opacity)
-                case shortcutsStep: ShortcutsStage(store: store).transition(.opacity)
+                case shortcutsStep:
+                    ShortcutsStage(store: store)
+                        .environment(\.allowAppControl, { store.allowAppControl() })
+                        .transition(.opacity)
                 default: DictationStage(store: store, scripted: step == 0).transition(.opacity)
                 }
             }
@@ -4519,13 +4546,15 @@ private struct ShortcutsStage: View {
         VStack(alignment: .leading, spacing: 8) {
             shortcutRow(
                 title: "Dictate",
-                detail: "Hold to talk"
+                detail: store.state.accessibility ? "Hold to talk" : "Needs a regular key"
             ) {
                 HotkeyKeysField(
                     keys: [store.hotkeyDisplay],
                     rawSpecs: [store.config.hotkeys.first ?? "fn"],
                     canAdd: false,
                     allowEmpty: false,
+                    // What is shown is the one that works.
+                    hasAccess: true,
                     onSuspend: { store.onSuspendHotkey?($0) },
                     onRecorded: { spec, _ in store.setHotkey(spec, at: 0) },
                     onRemove: { _ in }
@@ -4542,6 +4571,7 @@ private struct ShortcutsStage: View {
                     canAdd: store.readClipboardHotkeyDisplay == nil,
                     allowEmpty: true,
                     emptyAddLabel: "Set…",
+                    hasAccess: store.state.accessibility,
                     onSuspend: { store.onSuspendHotkey?($0) },
                     onRecorded: { spec, _ in store.setReadClipboardHotkey(spec) },
                     onRemove: { _ in store.clearReadClipboardHotkey() }
@@ -4558,6 +4588,7 @@ private struct ShortcutsStage: View {
                     canAdd: store.meetingHotkeyDisplay == nil,
                     allowEmpty: true,
                     emptyAddLabel: "Set…",
+                    hasAccess: store.state.accessibility,
                     onSuspend: { store.onSuspendHotkey?($0) },
                     onRecorded: { spec, _ in store.setMeetingHotkey(spec) },
                     onRemove: { _ in store.clearMeetingHotkey() }
@@ -4574,6 +4605,8 @@ private struct ShortcutsStage: View {
                     canAdd: store.meetingBookmarkHotkeyDisplay == nil,
                     allowEmpty: true,
                     emptyAddLabel: "Set…",
+                    hasAccess: store.state.accessibility,
+                    feature: .meetingMoments,
                     onSuspend: { store.onSuspendHotkey?($0) },
                     onRecorded: { spec, _ in store.setMeetingMomentHotkey(spec, note: false) },
                     onRemove: { _ in store.clearMeetingMomentHotkey(note: false) }
@@ -4590,6 +4623,8 @@ private struct ShortcutsStage: View {
                     canAdd: store.meetingNoteHotkeyDisplay == nil,
                     allowEmpty: true,
                     emptyAddLabel: "Set…",
+                    hasAccess: store.state.accessibility,
+                    feature: .meetingMoments,
                     onSuspend: { store.onSuspendHotkey?($0) },
                     onRecorded: { spec, _ in store.setMeetingMomentHotkey(spec, note: true) },
                     onRemove: { _ in store.clearMeetingMomentHotkey(note: true) }
@@ -4639,14 +4674,13 @@ private struct HomeView: View {
     @Environment(\.colorScheme) private var scheme
 
     private enum Status {
-        case listening, transcribing, off, modelFailed, needsAccessibility, needsMicrophone, fnKeyTaken, loading, ready
+        case listening, transcribing, off, modelFailed, needsMicrophone, fnKeyTaken, loading, ready
     }
 
     private var status: Status {
         if store.isRecordingDictation { return .listening }
         if store.isTranscribing { return .transcribing }
         if store.config.paused { return .off }
-        if !store.state.accessibility { return .needsAccessibility }
         if store.state.microphone != "granted" { return .needsMicrophone }
         if store.fnKeyConflict { return .fnKeyTaken }
         if !store.state.modelReady { return store.state.error == nil ? .loading : .modelFailed }
@@ -4659,7 +4693,7 @@ private struct HomeView: View {
         case .transcribing: return "Writing\nit down"
         case .off: return "alo is\nswitched off"
         case .modelFailed: return "The model\ndidn’t load"
-        case .needsAccessibility, .needsMicrophone, .fnKeyTaken: return "One step\nto go"
+        case .needsMicrophone, .fnKeyTaken: return "One step\nto go"
         case .loading: return "Warming up"
         case .ready: return "\(store.config.mode == .hold ? "Hold" : "Press") \(store.hotkeyDisplay).\nJust talk."
         }
@@ -4669,17 +4703,21 @@ private struct HomeView: View {
         let key = store.hotkeyDisplay
         switch status {
         case .listening:
+            if !store.state.accessibility {
+                return store.config.mode == .hold
+                    ? "Let go of \(key), then paste your words with ⌘V."
+                    : "Press \(key) again, then paste your words with ⌘V."
+            }
             return store.config.mode == .hold
                 ? "Let go of \(key) and your words land at the cursor."
                 : "Press \(key) again and your words land at the cursor."
         case .transcribing:
-            return "Your words are on their way to the cursor."
+            return store.state.accessibility
+                ? "Your words are on their way to the cursor." : "Your words are on their way to the clipboard."
         case .off:
             return "\(key) works as usual until you switch alo back on."
         case .modelFailed:
             return store.state.error ?? "alo couldn’t load its speech model."
-        case .needsAccessibility:
-            return "Allow Accessibility so alo can notice \(key) and paste into your apps."
         case .needsMicrophone:
             return "Allow the microphone so alo can hear you while \(key) is held."
         case .fnKeyTaken:
@@ -4688,6 +4726,10 @@ private struct HomeView: View {
             let phase = store.state.phase
             return phase.prefix(1).uppercased() + phase.dropFirst() + ". This takes a few seconds."
         case .ready:
+            if !store.state.accessibility {
+                return "Your words are copied, and you paste them with ⌘V. Allow alo in "
+                    + "\(PasteAccess.pageName()) and it pastes for you."
+            }
             if store.config.mode == .hold {
                 return "Your words land right at the cursor. Double-tap \(store.hotkeyDisplay) to go hands-free."
             }
@@ -4700,7 +4742,7 @@ private struct HomeView: View {
             return true
         }
         switch status {
-        case .needsAccessibility, .needsMicrophone, .fnKeyTaken, .modelFailed:
+        case .needsMicrophone, .fnKeyTaken, .modelFailed:
             return false
         case .ready, .listening, .transcribing, .loading, .off:
             return !store.historyEntries.isEmpty || !store.meetingSessions.isEmpty
@@ -4830,12 +4872,9 @@ private struct HomeView: View {
         case .off:
             Button("Switch On") { store.onTogglePaused?(false) }
                 .buttonStyle(MatteButtonStyle())
-        case .needsAccessibility:
-            Button("Allow Accessibility…") {
-                store.onRequestAccessibility?()
-                store.onOpenSystemSettings?("Privacy_Accessibility")
-            }
-            .buttonStyle(MatteButtonStyle(prominent: true))
+        case .ready where !store.state.accessibility:
+            Button("Let alo Paste for You…") { store.allowAppControl() }
+            .buttonStyle(MatteButtonStyle())
         case .needsMicrophone:
             Button(store.state.microphone == "not requested" ? "Allow Microphone" : "Open Microphone Settings…") {
                 if store.state.microphone == "not requested" {
@@ -5652,25 +5691,11 @@ private struct PermissionsStage: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             PermissionCard(
-                symbol: "accessibility",
-                title: "Accessibility",
-                detail: store.state.accessibility ? "Allowed" : "Hotkey and pasting",
-                done: store.state.accessibility
-            ) {
-                Button("Allow…") {
-                    store.onRequestAccessibility?()
-                    store.onOpenSystemSettings?("Privacy_Accessibility")
-                }
-                .buttonStyle(MatteButtonStyle(prominent: leads))
-            }
-
-            PermissionCard(
                 symbol: "mic.fill",
                 title: "Microphone",
                 detail: store.state.microphone == "granted" ? "Allowed" : "Only while you talk",
                 done: store.state.microphone == "granted"
             ) {
-                // Accessibility comes first, so only one button asks for attention at a time.
                 Button(store.state.microphone == "not requested" ? "Allow" : "Open…") {
                     if store.state.microphone == "not requested" {
                         store.onRequestMicrophone?()
@@ -5678,10 +5703,26 @@ private struct PermissionsStage: View {
                         store.onOpenSystemSettings?("Privacy_Microphone")
                     }
                 }
-                .buttonStyle(MatteButtonStyle(prominent: leads && store.state.accessibility))
+                .buttonStyle(MatteButtonStyle(prominent: leads))
             }
 
-            if store.usesFnKey {
+            note(AppControlFeature.microphoneOnly)
+
+            PermissionCard(
+                symbol: "accessibility",
+                title: AppControlFeature.paste.title,
+                detail: store.appControl.label,
+                done: store.state.accessibility
+            ) {
+                Button("\(AppControlFeature.allowTitle)…") { store.allowAppControl() }
+                    .buttonStyle(MatteButtonStyle())
+            }
+
+            if !store.state.accessibility {
+                note("\(AppControlFeature.unlocks) \(AppControlExplainer.whereToAllow(leftOutApp: nil))")
+            }
+
+            if store.usesFnKey, store.state.accessibility {
                 PermissionCard(
                     symbol: "globe",
                     title: "The fn key",
@@ -5704,6 +5745,14 @@ private struct PermissionsStage: View {
             .frame(maxWidth: .infinity)
         }
         .padding(12)
+    }
+
+    private func note(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 11))
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, 4)
     }
 }
 
@@ -6426,6 +6475,7 @@ private struct SettingsView: View {
         ("Right ⌥", "right_option"),
         ("Left ⌥", "left_option"),
         ("Right ⌘", "right_command"),
+        ("⌥D", "opt+d"),
         ("⌃⌥Space", "ctrl+opt+space"),
         ("F18", "f18"),
     ]
@@ -6613,6 +6663,7 @@ private struct SettingsView: View {
                         }
                     }
                     .formStyle(.grouped)
+                    .environment(\.allowAppControl, { store.allowAppControl() })
                     .scrollContentBackground(.hidden)
                     .contentMargins(.horizontal, horizontalInset, for: .scrollContent)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -6769,6 +6820,7 @@ private struct SettingsView: View {
             } label: {
                 Text("Default capture mode")
                 Text("Online Call records your mic and the call. Room Mic records one microphone. Auto picks for you.")
+                Text(MeetingCaptureMode.systemAudioNote)
             }
 
             Picker("Transcription language", selection: Binding(
@@ -7127,6 +7179,9 @@ private struct SettingsView: View {
         return max(300, target.timeIntervalSince(now))
     }
 
+    /// The faded preset that was clicked, while its popover is open.
+    @State private var explainedPreset: String?
+
     private var hotkeySection: some View {
         Section {
             let hotkeys = store.config.hotkeys
@@ -7135,6 +7190,7 @@ private struct SettingsView: View {
                     keys: hotkeys.map { (try? HotkeySpec.parse($0))?.displayName ?? $0 },
                     rawSpecs: hotkeys,
                     canAdd: store.canAddHotkey,
+                    hasAccess: store.state.accessibility,
                     onSuspend: { store.onSuspendHotkey?($0) },
                     onRecorded: { spec, index in store.setHotkey(spec, at: index) },
                     onRemove: { store.removeHotkey(at: $0) }
@@ -7150,11 +7206,17 @@ private struct SettingsView: View {
                 FlowLayout(spacing: 5) {
                     ForEach(presets, id: \.spec) { preset in
                         let selected = store.hasHotkey(preset.spec)
+                        let works = store.activeDisplay(preset.spec) != nil
                         Button(preset.label) {
-                            store.toggleHotkey(preset.spec)
+                            if works { store.toggleHotkey(preset.spec) } else { explainedPreset = preset.spec }
                         }
                         .buttonStyle(ChipButtonStyle(selected: selected))
-                        .disabled(selected ? hotkeys.count <= 1 : !store.canAddHotkey)
+                        .disabled(works && (selected ? hotkeys.count <= 1 : !store.canAddHotkey))
+                        .modifier(UnavailableShortcut(
+                            feature: works ? nil : .modifierKeys,
+                            isExplaining: Binding(
+                                get: { explainedPreset == preset.spec },
+                                set: { if !$0 { explainedPreset = nil } })))
                     }
                 }
             }
@@ -7168,12 +7230,28 @@ private struct SettingsView: View {
                 }
             }
             .pickerStyle(.segmented)
+
+            LabeledContent {
+                if store.appControl == .none {
+                    Button(AppControlFeature.allowTitle) { store.allowAppControl() }
+                        .buttonStyle(ChipButtonStyle(selected: true))
+                } else {
+                    Text(store.appControl.shortLabel)
+                }
+            } label: {
+                Text(AppControlFeature.paste.title)
+                Text(store.appControl.explanation)
+            }
         } header: {
             Text("Dictation Shortcuts")
         } footer: {
             VStack(alignment: .leading, spacing: 4) {
                 if let error = store.hotkeyError {
                     footnote(error, color: .red)
+                } else if let note = store.appControl.shortcutNote(
+                    shortcut: store.hotkeyDisplay, plainShortcut: store.plainHotkeyDisplay)
+                {
+                    footnote(note)
                 } else if store.fnKeyConflict {
                     footnote("macOS is also using the fn key. Set “Press 🌐 key to” to Do Nothing in Keyboard settings.")
                 } else if store.config.mode == .hold && store.hotkeyIsModifierOnly {
@@ -7197,6 +7275,7 @@ private struct SettingsView: View {
                     canAdd: store.meetingHotkeyDisplay == nil,
                     allowEmpty: true,
                     emptyAddLabel: "Set shortcut…",
+                    hasAccess: store.state.accessibility,
                     onSuspend: { store.onSuspendHotkey?($0) },
                     onRecorded: { spec, _ in store.setMeetingHotkey(spec) },
                     onRemove: { _ in store.clearMeetingHotkey() }
@@ -7213,6 +7292,8 @@ private struct SettingsView: View {
                     canAdd: store.meetingBookmarkHotkeyDisplay == nil,
                     allowEmpty: true,
                     emptyAddLabel: "Set shortcut…",
+                    hasAccess: store.state.accessibility,
+                    feature: .meetingMoments,
                     onSuspend: { store.onSuspendHotkey?($0) },
                     onRecorded: { spec, _ in store.setMeetingMomentHotkey(spec, note: false) },
                     onRemove: { _ in store.clearMeetingMomentHotkey(note: false) }
@@ -7229,6 +7310,8 @@ private struct SettingsView: View {
                     canAdd: store.meetingNoteHotkeyDisplay == nil,
                     allowEmpty: true,
                     emptyAddLabel: "Set shortcut…",
+                    hasAccess: store.state.accessibility,
+                    feature: .meetingMoments,
                     onSuspend: { store.onSuspendHotkey?($0) },
                     onRecorded: { spec, _ in store.setMeetingMomentHotkey(spec, note: true) },
                     onRemove: { _ in store.clearMeetingMomentHotkey(note: true) }
@@ -7251,6 +7334,7 @@ private struct SettingsView: View {
                     canAdd: store.readClipboardHotkeyDisplay == nil,
                     allowEmpty: true,
                     emptyAddLabel: "Set shortcut…",
+                    hasAccess: store.state.accessibility,
                     onSuspend: { store.onSuspendHotkey?($0) },
                     onRecorded: { spec, _ in store.setReadClipboardHotkey(spec) },
                     onRemove: { _ in store.clearReadClipboardHotkey() }
@@ -7267,6 +7351,7 @@ private struct SettingsView: View {
                     canAdd: store.speakImageHotkeyDisplay == nil,
                     allowEmpty: true,
                     emptyAddLabel: "Set shortcut…",
+                    hasAccess: store.state.accessibility,
                     onSuspend: { store.onSuspendHotkey?($0) },
                     onRecorded: { spec, _ in store.setSpeakImageHotkey(spec) },
                     onRemove: { _ in store.clearSpeakImageHotkey() }
@@ -7284,6 +7369,7 @@ private struct SettingsView: View {
                         canAdd: store.recapHotkeyDisplay == nil,
                         allowEmpty: true,
                         emptyAddLabel: "Set shortcut…",
+                        hasAccess: store.state.accessibility,
                         onSuspend: { store.onSuspendHotkey?($0) },
                         onRecorded: { spec, _ in store.setRecapHotkey(spec) },
                         onRemove: { _ in store.clearRecapHotkey() }
@@ -7313,14 +7399,14 @@ private struct SettingsView: View {
             }
 
             LabeledContent {
-                actionHotkeyField(\.rewriteSelectionHotkey, display: store.rewriteSelectionHotkeyDisplay)
+                actionHotkeyField(\.rewriteSelectionHotkey, .rewriteSelection, display: store.rewriteSelectionHotkeyDisplay)
             } label: {
                 Text("Rewrite Selection")
                 Text("Polish the selected text with local AI and preview it at the caret. Return replaces it, Esc keeps the original.")
             }
 
             LabeledContent {
-                actionHotkeyField(\.scanToCursorHotkey, display: store.scanToCursorHotkeyDisplay)
+                actionHotkeyField(\.scanToCursorHotkey, .scanToCursor, display: store.scanToCursorHotkeyDisplay)
             } label: {
                 Text("Scan to Cursor")
                 Text("Read printed text with your Mac’s or iPhone’s camera and click a line to insert it where you are typing")
@@ -7330,13 +7416,17 @@ private struct SettingsView: View {
         }
     }
 
-    private func actionHotkeyField(_ field: WritableKeyPath<Config, String?>, display: String?) -> some View {
+    private func actionHotkeyField(
+        _ field: WritableKeyPath<Config, String?>, _ feature: AppControlFeature, display: String?
+    ) -> some View {
         HotkeyKeysField(
             keys: display.map { [$0] } ?? [],
             rawSpecs: store.config[keyPath: field].map { [$0] } ?? [],
             canAdd: display == nil,
             allowEmpty: true,
             emptyAddLabel: "Set shortcut…",
+            hasAccess: store.state.accessibility,
+            feature: feature,
             onSuspend: { store.onSuspendHotkey?($0) },
             onRecorded: { spec, _ in store.setActionHotkey(spec, field) },
             onRemove: { _ in store.clearActionHotkey(field) }
@@ -7569,11 +7659,16 @@ private struct SettingsView: View {
                 Text("Deliver text")
                 Text(deliveryNote)
             }
+            if let note = AppControlFeature.deliveryNote(
+                store.config.paste, typesLive: store.config.liveTypeAsYouSpeak, scope: store.appControl)
+            {
+                AppControlNote(text: note) { store.allowAppControl() }
+            }
 
             if store.config.paste == .auto {
                 Toggle(isOn: binding(\.autoCopyWhenNoField)) {
                     Text("Auto-copy when no text field is focused")
-                    Text("When off, leaves your clipboard untouched and shows a Copy button on the pill.")
+                    Text("In apps alo may paste into. When off, alo leaves your clipboard alone and shows a Copy button on the pill. Where alo may not paste, it always copies your words and shows the ⌘V card.")
                 }
             }
 
@@ -7633,6 +7728,9 @@ private struct SettingsView: View {
             Toggle(isOn: binding(\.screenContext)) {
                 Text("Use what’s on screen")
                 Text("Reads the names and terms in front of you, so they come out spelled right.")
+            }
+            if let note = AppControlFeature.screenNote(isOn: store.config.screenContext, scope: store.appControl) {
+                AppControlNote(text: note) { store.allowAppControl() }
             }
             Toggle(isOn: binding(\.learnFromEdits)) {
                 Text("Learn from my corrections")
@@ -8940,6 +9038,45 @@ private struct AutoSendAppRow: View {
 
 // MARK: - Hotkey recorder
 
+/// Fades a shortcut that does nothing until alo is allowed to control other apps. A click on it says
+/// why, and leads there.
+private struct UnavailableShortcut: ViewModifier {
+    /// What needs it. Nil when the shortcut works.
+    let feature: AppControlFeature?
+    @Binding var isExplaining: Bool
+    /// Records another shortcut in its place, where one with a regular key would work.
+    var onChange: (() -> Void)?
+    @Environment(\.allowAppControl) private var allow
+
+    func body(content: Content) -> some View {
+        if let feature {
+            content.opacity(0.4)
+                .help("Needs \(PasteAccess.pageName()). Click to see why.")
+                .accessibilityHint("Not working yet. Says what it needs")
+                .popover(isPresented: $isExplaining, arrowEdge: .bottom) {
+                    AppControlExplainer(
+                        feature: feature,
+                        onAllow: {
+                            isExplaining = false
+                            allow()
+                        },
+                        onChangeShortcut: onChange.map { change in
+                            {
+                                isExplaining = false
+                                // The popover has the keyboard until it is gone.
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: change)
+                            }
+                        },
+                        onDismiss: { isExplaining = false })
+                        .padding(14)
+                        .frame(width: 320)
+                }
+        } else {
+            content
+        }
+    }
+}
+
 /// Every dictation key on one line, like a shortcut field: click a key to change it, hover it
 /// for × (or right-click it) to remove it or switch 1×/2×/3× tap count, and + to add another.
 private struct HotkeyKeysField: View {
@@ -8950,12 +9087,18 @@ private struct HotkeyKeysField: View {
     let canAdd: Bool
     var allowEmpty: Bool = false
     var emptyAddLabel: String? = nil
+    /// Without paste access only plain shortcuts work, and for some actions none do.
+    let hasAccess: Bool
+    /// What it is for, if that never works without. Nil when it does with a regular key.
+    var feature: AppControlFeature?
     let onSuspend: (Bool) -> Void
     /// A recorded hotkey for slot `index`, or a new one when `index` is nil.
     let onRecorded: (String, Int?) -> Void
     let onRemove: (Int) -> Void
 
     @State private var target: Int??
+    /// The faded key that was clicked, while its popover is open.
+    @State private var explained: Int?
     @State private var monitor: Any?
     @State private var pendingModifiers: [String] = []
     @State private var capturedBaseSpec: String?
@@ -8991,16 +9134,24 @@ private struct HotkeyKeysField: View {
                 ForEach(Array(keys.enumerated()), id: \.offset) { index, label in
                     let raw = index < rawSpecs.count ? rawSpecs[index] : nil
                     let parsed = raw.flatMap { try? HotkeySpec.parse($0) }
+                    let works = raw == nil
+                        || HotkeySpec.activeDisplayName(raw, hasAccess: hasAccess, needsAccess: feature != nil) != nil
                     HotkeyToken(
                         label: label,
                         tapCount: parsed?.tapCount ?? 1,
                         removable: allowEmpty || keys.count > 1,
-                        onChange: { startRecording(index) },
+                        onChange: { if works { startRecording(index) } else { explained = index } },
+                        onRecord: { startRecording(index) },
                         onSetTapCount: parsed.map { spec in
                             { count in onRecorded(spec.withTapCount(count), index) }
                         },
                         onRemove: { onRemove(index) }
                     )
+                    .modifier(UnavailableShortcut(
+                        feature: works ? nil : feature ?? .modifierKeys,
+                        isExplaining: Binding(
+                            get: { explained == index }, set: { if !$0 { explained = nil } }),
+                        onChange: feature == nil ? { startRecording(index) } : nil))
                 }
                 if canAdd {
                     Button {
@@ -9160,7 +9311,10 @@ private struct HotkeyToken: View {
     let label: String
     var tapCount: Int = 1
     let removable: Bool
+    /// A click.
     let onChange: () -> Void
+    /// Always records, from the context menu.
+    let onRecord: () -> Void
     var onSetTapCount: ((Int) -> Void)? = nil
     let onRemove: () -> Void
 
@@ -9201,7 +9355,7 @@ private struct HotkeyToken: View {
         .onHover { hovering = $0 }
         .animation(.easeOut(duration: 0.12), value: hovering || hoveringBadge)
         .contextMenu {
-            Button("Change…", action: onChange)
+            Button("Change…", action: onRecord)
             if let onSetTapCount {
                 Divider()
                 Button(tapCount == 1 ? "✓ Single press" : "Single press") { onSetTapCount(1) }
