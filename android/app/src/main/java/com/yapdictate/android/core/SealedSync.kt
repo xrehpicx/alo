@@ -36,7 +36,8 @@ internal object SealedSync {
     /** Asked, sealed and empty, before anything else: the answer proves the Mac holds the key. */
     const val HELLO_PATH = "/v1/e2ee"
 
-    private const val MAX_BYTES = 40 * 1024 * 1024
+    /** Nothing longer is sealed, opened, or even read off the network. */
+    const val MAX_BYTES = 40 * 1024 * 1024
     private const val SALT_BYTES = 16
     private const val TAG_BYTES = 16
     private const val HMAC_BYTES = 32

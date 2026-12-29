@@ -68,7 +68,7 @@ internal class SealedPairingClient(private val send: (MacRequest) -> MacAnswer) 
         // Not on the thread that cancels, which may be the screen's.
         waiting.invokeOnCancellation { thread(name = "yap-hang-up", isDaemon = true) { call.cancel() } }
         thread(name = "yap-pairing", isDaemon = true) {
-            val answer = runCatching { send(MacRequest("POST", path, body.toByteArray(), readTimeoutMs = timeoutMs, call = call)) }
+            val answer = runCatching { send(MacRequest("POST", path, body.toByteArray(), readTimeoutMs = timeoutMs, call = call, maxBytes = SealedTransport.SMALL_ANSWER)) }
             answer.fold({ waiting.resume(it) }, { waiting.resumeWithException(it) })
         }
     }

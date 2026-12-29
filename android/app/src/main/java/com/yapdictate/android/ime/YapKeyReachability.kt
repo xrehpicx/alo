@@ -3,6 +3,8 @@ package com.yapdictate.android.ime
 import android.content.Context
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import com.yapdictate.android.core.readOrSetAside
+import com.yapdictate.android.core.writeBytesBounded
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -51,6 +53,8 @@ object YapKeyReachability {
     private const val MIN_KEY_WEIGHT = 0.84f
     private const val MAX_KEY_WEIGHT = 1.26f
     private const val MAX_SESSION_DELTA = 0.055f
+    /** It's a few numbers for each letter. */
+    private const val MAX_STORE_BYTES = 512 * 1024
 
     private val json = Json {
         ignoreUnknownKeys = true
@@ -78,7 +82,11 @@ object YapKeyReachability {
     private var deletedAtMs: Long = 0L
 
     fun init(context: Context, layout: LetterLayout) {
-        folder = File(context.applicationContext.filesDir, "yap_store")
+        open(File(context.applicationContext.filesDir, "yap_store"), layout)
+    }
+
+    internal fun open(folder: File?, layout: LetterLayout) {
+        this.folder = folder
         this.layout = layout
         load()
     }
@@ -95,20 +103,14 @@ object YapKeyReachability {
         val file = storeFile ?: return
         synchronized(lock) {
             dirty = false
-            if (file.exists()) {
-                runCatching {
-                    val loaded = json.decodeFromString<ReachProfileFile>(file.readText())
-                    stats.clear()
-                    loaded.stats.forEach { (k, v) -> k.singleOrNull()?.let { c -> stats[c] = v } }
-                    currentWeights.clear()
-                    uniformWeights().forEach { (c, u) -> currentWeights[c] = u }
-                    loaded.displayWeights.forEach { (k, w) ->
-                        k.singleOrNull()?.let { c -> currentWeights[c] = w.coerceIn(MIN_KEY_WEIGHT, MAX_KEY_WEIGHT) }
-                    }
-                    normalizeInto(currentWeights)
+            // Also when it can't be read: what's in memory may be another layout's.
+            resetLocked()
+            readOrSetAside(file, MAX_STORE_BYTES) { json.decodeFromString<ReachProfileFile>(it) }?.let { loaded ->
+                loaded.stats.forEach { (k, v) -> k.singleOrNull()?.let { c -> stats[c] = v } }
+                loaded.displayWeights.forEach { (k, w) ->
+                    k.singleOrNull()?.let { c -> currentWeights[c] = w.coerceIn(MIN_KEY_WEIGHT, MAX_KEY_WEIGHT) }
                 }
-            } else {
-                resetLocked()
+                normalizeInto(currentWeights)
             }
             publishLocked()
         }
@@ -343,14 +345,11 @@ object YapKeyReachability {
         val f = storeFile ?: return
         dirty = false
         runCatching {
-            f.parentFile?.mkdirs()
             val payload = ReachProfileFile(
                 stats = stats.mapKeys { it.key.toString() },
                 displayWeights = currentWeights.mapKeys { it.key.toString() }
             )
-            val tmp = File(f.parentFile, f.name + ".tmp")
-            tmp.writeText(json.encodeToString(payload))
-            tmp.renameTo(f)
+            writeBytesBounded(f, json.encodeToString(payload).encodeToByteArray(), MAX_STORE_BYTES)
         }
     }
 

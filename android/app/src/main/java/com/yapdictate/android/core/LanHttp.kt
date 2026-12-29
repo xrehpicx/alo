@@ -78,7 +78,7 @@ internal class LanHttp(
             )
     }
 
-    /** One request, one answer, whatever its status. */
+    /** One request, one answer, whatever its status. Throws [AnswerTooLargeException] for one that's longer than the request allows. */
     override fun send(request: MacRequest, host: String, port: Int): MacAnswer {
         val address = locate(host)
         check(mayReach(address)) { LOCAL_NETWORK_BLOCKED }
@@ -103,7 +103,13 @@ internal class LanHttp(
             if (request.call?.connected { conn.disconnect() } == false) throw SocketException("hung up")
             if (request.method != "GET") conn.outputStream.use { it.write(request.body) }
             val status = conn.responseCode
-            val body = (if (status in 200..299) conn.inputStream else conn.errorStream)?.use { it.readBytes() } ?: ByteArray(0)
+            val isFine = status in 200..299
+            val maxBytes = if (isFine) request.maxBytes else minOf(request.maxBytes, MAX_REFUSAL_BYTES)
+            if (conn.contentLengthLong > maxBytes) throw AnswerTooLargeException()
+            val body = (if (isFine) conn.inputStream else conn.errorStream)?.use { from ->
+                // It may not have said how long it is, or unpack to more. Hung up on first: closing it may read on.
+                from.readAtMost(maxBytes) ?: run { conn.disconnect(); throw AnswerTooLargeException() }
+            } ?: ByteArray(0)
             val headers = conn.headerFields.entries.filter { it.key != null }.associate { (name, values) -> name.lowercase() to values.joinToString(",") }
             return MacAnswer(status, headers, body)
         } catch (e: ConnectException) {
@@ -121,7 +127,15 @@ internal class LanHttp(
         val digits = checkNotNull(address.hostAddress)
         return if (address is Inet6Address) "[$digits]" else digits
     }
+
+    private companion object {
+        /** A Mac says no in a sentence. */
+        const val MAX_REFUSAL_BYTES = 64 * 1024
+    }
 }
+
+/** Whoever answered went on for longer than they may. None of it was used. */
+internal class AnswerTooLargeException : IllegalStateException("The answer was longer than anything your Mac sends, so alo ignored it.")
 
 /** The network an app's traffic goes over. */
 internal data class PhoneNetwork(val isVpn: Boolean, val addresses: List<InetAddress>) {

@@ -64,6 +64,16 @@ class YapRepository internal constructor(private val dir: File, private val vaul
     private val syncFile = File(dir, "sync.json")
     private val clipboardFile = File(dir, "clipboard.json")
 
+    /** The most each may be, read or written. */
+    private fun limitOf(file: File): Int = when (file) {
+        // 200 dictations, and thousands of lines of talk.
+        historyFile, turnsFile, macTurnsFile -> 16 * MB
+        clipboardFile -> 8 * MB
+        // Your words and snippets are in it, and a Mac's.
+        settingsFile, settingsCopy -> 4 * MB
+        else -> MB
+    }
+
     private val _lockedItself = MutableStateFlow(false)
     /** The settings couldn't be read, so there's no telling whether Privacy Lock was on. It is, until you turn it off. */
     val lockedItself: StateFlow<Boolean> = _lockedItself.asStateFlow()
@@ -215,7 +225,7 @@ class YapRepository internal constructor(private val dir: File, private val vaul
         updateSyncState { it.copy(deletedDictationIds = (it.deletedDictationIds + _history.value.map { d -> d.id }).distinct().takeLast(500)) }
         _history.change(historyFile) { emptyList() }
         _days.change(daysFile) { emptyList() }
-        Unit
+        forgetAsides(historyFile, daysFile)
     }
 
     fun restoreDictation(item: YapDictationItem): Unit = synchronized(lock) {
@@ -266,7 +276,10 @@ class YapRepository internal constructor(private val dir: File, private val vaul
     fun clearUnpinnedClipboard() = changeClipboard { clips -> clips.filter { it.pinned } }
 
     /** Pinned clips too. */
-    fun clearClipboard() = changeClipboard { emptyList() }
+    fun clearClipboard() {
+        changeClipboard { emptyList() }
+        forgetAsides(clipboardFile)
+    }
 
     /** Takes what has run out off the disk. Cheap when there's nothing to do. */
     fun purgeClipboard() = purgeClipboard(alsoSecrets = false)
@@ -276,6 +289,8 @@ class YapRepository internal constructor(private val dir: File, private val vaul
         // One you pinned yourself is yours to keep or clear.
         val kept = clips.filterNot { isOver(it) || alsoSecrets && !it.pinned && ClipSecrets.isSecret(it.text) }
         if (kept.size != clips.size) setClipboard(kept)
+        // Clips that can't be read run out like the rest.
+        asidesOf(clipboardFile).filter { now() - it.lastModified() !in -CLOCK_SLACK_MS until _settings.value.clipboardKeep.millis }.forEach { it.delete() }
     }
 
     private fun isOver(clip: YapClipboardItem): Boolean {
@@ -359,7 +374,10 @@ class YapRepository internal constructor(private val dir: File, private val vaul
     }
 
     /** Everything that was heard is forgotten, and what a Mac heard up to now doesn't come back with a sync. */
-    fun clearTimeline() = forgetTalk(0, maxOf(now(), _turns.value.maxOfOrNull { it.timestampMillis } ?: 0, _bookmarks.value.maxOfOrNull { it.timestampMillis } ?: 0))
+    fun clearTimeline() {
+        forgetTalk(0, maxOf(now(), _turns.value.maxOfOrNull { it.timestampMillis } ?: 0, _bookmarks.value.maxOfOrNull { it.timestampMillis } ?: 0))
+        forgetAsides(turnsFile, macTurnsFile, bookmarksFile)
+    }
 
     /** Forgets what was said and marked between these two moments. Off the disk too, by the time it returns. */
     fun forgetTalk(fromMillis: Long, toMillis: Long) {
@@ -418,9 +436,23 @@ class YapRepository internal constructor(private val dir: File, private val vaul
                 checkNotNull(pendingTurns).also { writingTurns = it; pendingTurns = null }
             }
             val (mac, own) = snapshot.partition { it.mac }
-            if (mac != macWritten && writeJson(macTurnsFile, mac)) macWritten = mac
-            if (own != ownWritten && writeJson(turnsFile, own)) ownWritten = own
+            if (mac != macWritten && writeTurns(macTurnsFile, mac)) macWritten = mac
+            if (own != ownWritten && writeTurns(turnsFile, own)) ownWritten = own
             synchronized(lock) { writingTurns = null }
+        }
+    }
+
+    /** Without the oldest, if they're too long to be read again. */
+    private fun writeTurns(file: File, turns: List<YapTranscriptTurn>): Boolean {
+        var left = turns
+        while (true) {
+            try {
+                return writeBytesBounded(file, json.encodeToString(left).encodeToByteArray(), limitOf(file))
+            } catch (e: FileTooLargeException) {
+                left = left.drop(left.size / 4 + 1)
+            } catch (e: Throwable) {
+                return false
+            }
         }
     }
 
@@ -520,25 +552,25 @@ class YapRepository internal constructor(private val dir: File, private val vaul
 
     private fun reloadSensitiveFlows() {
         if (isPrivacyLocked()) return
-        _history.value = readJson(historyFile) ?: emptyList()
-        _days.value = readJson(daysFile) ?: Rhythm.of(_history.value)
-        val clips = readJson<List<YapClipboardItem>>(clipboardFile).orEmpty()
+        _history.value = readKept(historyFile) ?: emptyList()
+        _days.value = readKept(daysFile) ?: Rhythm.of(_history.value)
+        val clips = readKept<List<YapClipboardItem>>(clipboardFile).orEmpty()
         val keptClips = clips.filterNot { isOver(it) || !it.pinned && ClipSecrets.isSecret(it.text) }
         if (clips.size != keptClips.size) writeJson(clipboardFile, keptClips)
         _clipboardHistory.value = keptClips
-        _bookmarks.value = readJson(bookmarksFile) ?: emptyList()
-        _forgotten.value = readJson(forgottenFile) ?: emptyList()
+        _bookmarks.value = readKept(bookmarksFile) ?: emptyList()
+        _forgotten.value = readKept(forgottenFile) ?: emptyList()
         _syncState.value = readSync()
         val queued = pendingTurns ?: writingTurns
         if (queued != null) {
             _turns.value = queued
             return
         }
-        _turns.value = readJson<List<YapTranscriptTurn>>(turnsFile).orEmpty().map { it.withOrigin() }
+        _turns.value = readKept<List<YapTranscriptTurn>>(turnsFile).orEmpty().map { it.withOrigin() }
         // The large Mac file opens off the keyboard thread, ahead of any new writes.
         val generation = timesLocked
         turnsWriter.execute {
-            val mac = readJson<List<YapTranscriptTurn>>(macTurnsFile) ?: return@execute
+            val mac = readKept<List<YapTranscriptTurn>>(macTurnsFile) ?: return@execute
             synchronized(lock) {
                 fun merged(lines: List<YapTranscriptTurn>): List<YapTranscriptTurn> {
                     val here = lines.mapTo(HashSet()) { it.id }
@@ -738,16 +770,23 @@ class YapRepository internal constructor(private val dir: File, private val vaul
             true
         }
 
+    /** Null too if it can't be read, which for the settings and the pairing isn't the same as not being there. */
     private inline fun <reified T> readJson(file: File): T? {
         if (!file.exists()) return null
-        return runCatching { json.decodeFromString<T>(file.readText()) }.getOrNull()
+        return runCatching { json.decodeFromString<T>(readTextBounded(file, limitOf(file))) }.onFailure { logUnreadable(file, it) }.getOrNull()
+    }
+
+    /** For what you've said and kept: one that can't be read makes room for a new one, and isn't lost. */
+    private inline fun <reified T> readKept(file: File): T? = readOrSetAside(file, limitOf(file)) { json.decodeFromString<T>(it) }
+
+    /** What was in [files] is forgotten, so what couldn't be read of it goes as well. */
+    private fun forgetAsides(vararg files: File) {
+        if (!isPrivacyLocked()) files.flatMap(::asidesOf).forEach { it.delete() }
     }
 
     /** False if it couldn't be, and what was there before still is. */
     private inline fun <reified T> writeJson(file: File, value: T): Boolean = runCatching {
-        val tmp = File(file.parentFile, "${file.name}.tmp")
-        tmp.writeText(json.encodeToString(value))
-        tmp.renameTo(file)
+        writeBytesBounded(file, json.encodeToString(value).encodeToByteArray(), limitOf(file))
     }.getOrDefault(false)
 
     companion object {
@@ -773,5 +812,6 @@ class YapRepository internal constructor(private val dir: File, private val vaul
         /** And of what a Mac heard, which goes on listening when you're out: a few days. */
         const val MAC_TURNS_KEPT = 12_000
         private const val CLOCK_SLACK_MS = 60_000L
+        private const val MB = 1024 * 1024
     }
 }

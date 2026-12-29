@@ -3,6 +3,8 @@ package com.yapdictate.android.ime
 import android.content.Context
 import android.graphics.Paint
 import android.util.Log
+import com.yapdictate.android.core.readOrSetAside
+import com.yapdictate.android.core.writeBytesBounded
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -174,6 +176,7 @@ object EmojiHistory {
     )
 
     private const val LIMIT = 48
+    private const val MAX_BYTES = 512 * 1024
     private const val FADE = 0.985f
     /** What most people reach for, until you have your own. */
     private val starters = listOf("😂", "❤️", "👍", "😭", "🙏", "🔥", "🥰", "😅", "🎉", "👀", "😊", "💀", "🤔", "👏", "✨", "🙌")
@@ -217,18 +220,14 @@ object EmojiHistory {
     private fun file(context: Context) = File(context.filesDir, "yap_store/emoji.json")
 
     internal fun load(context: Context) {
-        runCatching { saved = json.decodeFromString<Saved>(file(context).readText()) }
+        readOrSetAside(file(context), MAX_BYTES) { json.decodeFromString<Saved>(it) }?.let { saved = it }
     }
 
     fun save(context: Context) {
         if (!dirty) return
         dirty = false
         runCatching {
-            val target = file(context)
-            target.parentFile?.mkdirs()
-            val tmp = File(target.parentFile, target.name + ".tmp")
-            tmp.writeText(json.encodeToString(Saved.serializer(), saved))
-            tmp.renameTo(target)
+            writeBytesBounded(file(context), json.encodeToString(Saved.serializer(), saved).encodeToByteArray(), MAX_BYTES)
         }
     }
 

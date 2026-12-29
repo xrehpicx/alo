@@ -172,6 +172,94 @@ class LanHttpTest {
         assertEquals(emptyList<String>(), elsewhere.asked)
     }
 
+    // ---------- answers that are too long ----------
+
+    /** Answers with [head], then goes on for as long as anybody listens, up to [most]. */
+    private inner class Endless(head: String, private val chunked: Boolean, private val most: Long = 64L * 1024 * 1024) {
+        @Volatile var sent = 0L
+        private val socket = ServerSocket(0, 10, at("127.0.0.1")).also { servers += it }
+        val port get() = socket.localPort
+        val talking = thread(isDaemon = true) {
+            try {
+                socket.accept().use { client ->
+                    val reader = client.getInputStream().bufferedReader()
+                    while (!reader.readLine().isNullOrEmpty()) Unit
+                    val out = client.getOutputStream()
+                    out.write("HTTP/1.1 $head\r\nConnection: close\r\n\r\n".toByteArray())
+                    val some = ByteArray(8 * 1024) { 'x'.code.toByte() }
+                    while (sent < most) {
+                        if (chunked) out.write("2000\r\n".toByteArray())
+                        out.write(some)
+                        if (chunked) out.write("\r\n".toByteArray())
+                        sent += some.size
+                    }
+                }
+            } catch (e: IOException) { /* hung up on */ }
+        }
+    }
+    private fun small(maxBytes: Int) = MacRequest("GET", "/v1/ping", connectTimeoutMs = 2_000, readTimeoutMs = 2_000, maxBytes = maxBytes)
+
+    @Test fun anAnswerThatNeverEndsIsHungUpOn() {
+        // Of a length it doesn't say, either way, and in what's sent along with a refusal too.
+        for ((head, chunked) in listOf(
+            "200 OK\r\nTransfer-Encoding: chunked" to true, "200 OK" to false,
+            "500 Oops\r\nTransfer-Encoding: chunked" to true, "401 Unauthorized" to false,
+        )) {
+            val mac = Endless(head, chunked)
+            assertThrows(head, AnswerTooLargeException::class.java) { LanHttp().send(small(100_000), "127.0.0.1", mac.port) }
+            mac.talking.join(5_000)
+            assertFalse("$head: hung up", mac.talking.isAlive)
+            assertTrue("$head: ${mac.sent} bytes went out", mac.sent < 32L * 1024 * 1024)
+        }
+    }
+
+    /** A connection that counts what's taken from it. */
+    private class Counted(url: URL, private val status: Int, private val length: String?) : HttpURLConnection(url) {
+        var opened = 0
+        var taken = 0L
+        var isOver = false
+        private val body = object : java.io.InputStream() {
+            override fun read(): Int { taken++; return 'x'.code }
+            override fun read(b: ByteArray, off: Int, len: Int): Int { taken += len; return len }
+        }
+        override fun connect() = Unit
+        override fun disconnect() { isOver = true }
+        override fun usingProxy() = false
+        override fun getResponseCode() = status
+        override fun getInputStream() = body.also { opened++ }
+        override fun getErrorStream() = body.also { opened++ }
+        override fun getHeaderField(name: String?) = length.takeIf { name.equals("content-length", ignoreCase = true) }
+        override fun getHeaderFields() = emptyMap<String, List<String>>()
+    }
+    private fun counted(request: MacRequest, status: Int, length: String?): Counted {
+        lateinit var conn: Counted
+        val lan = LanHttp(resolve = { listOf(at("192.168.1.17")) }, open = { url -> Counted(url, status, length).also { conn = it } })
+        assertThrows("$status $length", AnswerTooLargeException::class.java) { lan.send(request, "my-mac.local", 48391) }
+        assertTrue(conn.isOver)
+        return conn
+    }
+
+    @Test fun oneThatSaysItsTooLongIsntRead() {
+        for (status in listOf(200, 500)) {
+            assertEquals(0, counted(small(1_000), status, "1001").opened)
+            // More than an Int holds.
+            assertEquals(0, counted(small(1_000), status, "5000000000").opened)
+        }
+        assertEquals("what's sealed is never longer", 0, counted(ping, 200, "${40 * 1024 * 1024 + 1}").opened)
+    }
+
+    @Test fun noMoreIsTakenThanMayBeKept() {
+        for (length in listOf(null, "10", "not a number")) assertEquals(1_001, counted(small(1_000), 200, length).taken)
+        // A refusal is a sentence, however long the answer might have been.
+        assertEquals(64L * 1024 + 1, counted(ping, 503, null).taken)
+    }
+
+    @Test fun anAnswerOfJustTheLengthIsFine() {
+        val mac = Mac(ok("x".repeat(1_000)))
+        assertEquals(1_000, LanHttp().send(small(1_000), "127.0.0.1", mac.port).body.size)
+        assertThrows(AnswerTooLargeException::class.java) { LanHttp().send(small(999), "127.0.0.1", mac.port) }
+    }
+
     /** There's one door, and it's this one. */
     @Test fun nothingElseOpensAConnection() {
         val doors = File("src/main/java").walk().filter { it.extension == "kt" }
