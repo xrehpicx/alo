@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.117 · Dec 30, 2026
+
+- **Smoother chat send & receive:** Eliminates 20–30 FPS hitches in alo chats with single-hop thread snapshots, leading+trailing refresh coalescing, cached rich-text formatting, and lighter bubble and composer updates across macOS and the iOS shared core.
+- **Better dictation accuracy:** Adds gentle gain boost for quiet microphones, protects multi-word speech from over-eager disfluency trims, keeps fused tech acronyms and spoken fillers intact, fixes spurious all-caps verbs like `GET`, and tightens run-on sentence splits.
+- **Leaner local storage & model cleanup:** Compacts speaker journal audio, adds stale cache and download sweeping with storage controls in Settings, and introduces zero-PII playback-age tracking.
+
 ## 0.1.116 · Dec 30, 2026
 
 - **Live Dictation Final-Edit Verification (macOS):**
