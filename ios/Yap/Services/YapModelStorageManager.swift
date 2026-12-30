@@ -1,6 +1,7 @@
 import FluidAudio
 import Foundation
 import YapCore
+import YapTinyASR
 
 /// Model Storage & Tiers: measures this iPhone, recommends a tier, and installs or trims
 /// the cached model packs behind it.
@@ -20,6 +21,9 @@ final class YapModelStorageManager: ObservableObject {
         var installed: Set<YapModelComponent> = []
         /// Everything in the model cache, attributed to a pack or not.
         var modelBytes: Int64 = 0
+        /// On-demand TinyASR language packs stored in Application Support.
+        var tinyAsrBytes: Int64 = 0
+        var tinyAsrCachedPackCount: Int = 0
         var hasMeasured = false
     }
 
@@ -127,10 +131,13 @@ final class YapModelStorageManager: ObservableObject {
                 reading.installed.insert(component)
             }
         }
+        let tinyAsrBytes = YapTinyASREngine.installedBytes()
+        reading.tinyAsrBytes = tinyAsrBytes
+        reading.tinyAsrCachedPackCount = YapTinyASREngine.cachedPacks().count
         reading.modelBytes = max(
             cacheRoots().reduce(0) { $0 + directorySize($1) },
             reading.componentBytes.values.reduce(0, +)
-        )
+        ) + tinyAsrBytes
         reading.hasMeasured = true
         return reading
     }

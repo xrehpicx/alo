@@ -1,6 +1,7 @@
 import SwiftUI
 import YapCore
 import YapMesh
+import YapTinyASR
 
 /// Settings → Compute & Streaming: where what you dictate is turned into text, and whether
 /// Ambient Listening and meetings are streamed to a paired Mac. A Mac can do the work with
@@ -378,9 +379,13 @@ struct ComputeSettingsView: View {
     /// "Parakeet TDT v3 + YapFormatter-65M + Apple Intelligence": what is really there.
     private var onDeviceSummary: String {
         var parts: [String] = []
-        switch model.effectiveSpeechEngine {
-        case .parakeetLocal: parts.append("Parakeet TDT v3")
-        case .appleOnDevice: parts.append("Apple Speech")
+        if model.isTinyASRActive {
+            parts.append("TinyASR (\(YapTinyASRCatalog.shortDisplayName(for: model.settings.tinyAsrLanguage)))")
+        } else {
+            switch model.effectiveSpeechEngine {
+            case .parakeetLocal: parts.append("Parakeet TDT v3")
+            case .appleOnDevice: parts.append("Apple Speech")
+            }
         }
         if model.settings.neuralFormattingEnabled, YapNeuralPipeline.isBundled(.formatter) {
             parts.append("YapFormatter-65M")

@@ -1,5 +1,6 @@
 import SwiftUI
 import YapCore
+import YapTinyASR
 
 /// What the Settings hub says about the on-device models: which tier is in use and how
 /// much room it takes, "Smart · 498 MB". Everything else is a push away, in
@@ -17,8 +18,11 @@ struct ModelStorageSummaryText: View {
     }
 
     private var summary: String {
-        if storage.installingTier != nil {
+        if storage.installingTier != nil || model.speechService.tinyAsrStatus.isDownloading {
             return "Downloading…"
+        }
+        if model.isTinyASRActive {
+            return "TinyASR · \(YapTinyASRCatalog.shortDisplayName(for: model.settings.tinyAsrLanguage))"
         }
         guard storage.reading.hasMeasured else {
             return model.settings.modelTier.displayName
@@ -45,6 +49,7 @@ struct SpeechModelsView: View {
     var title = "Speech Models"
 
     @State private var confirmingRemoval: YapModelRemoval?
+    @State private var confirmingTinyASRRemoval = false
 
     private var activeTier: YapModelTier {
         model.activeModelTier
@@ -72,6 +77,8 @@ struct SpeechModelsView: View {
                     Text("Models run on this iPhone only. Dictation keeps using the tier with the checkmark until another one has finished downloading.")
                 }
             }
+
+            tinyAsrSection
 
             if showsComputeLink {
                 Section {
@@ -116,6 +123,104 @@ struct SpeechModelsView: View {
         .navigationBarTitleDisplayMode(.inline)
         .task {
             await storage.refresh()
+        }
+    }
+
+    // MARK: - TinyASR (75 Languages, Optional CPU Engine)
+
+    private var tinyAsrSection: some View {
+        let lang = model.settings.tinyAsrLanguage
+        let isCached = YapTinyASREngine.isCached(language: lang)
+        let pack = YapTinyASRCatalog.resolve(lang)?.pack
+        let downloadMB = Int((pack?.downloadMB ?? 35).rounded())
+        return Section {
+            Toggle("Use TinyASR (CPU)", isOn: Binding(
+                get: { model.settings.tinyAsrEnabled },
+                set: { model.setTinyASREnabled($0) }
+            ))
+            .accessibilityIdentifier("tinyasr_enabled_toggle")
+
+            if model.settings.tinyAsrEnabled || storage.reading.tinyAsrBytes > 0 {
+                Picker("Language", selection: Binding(
+                    get: { model.settings.tinyAsrLanguage },
+                    set: { model.setTinyASRLanguage($0) }
+                )) {
+                    Text("Auto-detect (downloaded packs)").tag(YapTinyASRCatalog.automatic)
+                    ForEach(YapTinyASRCatalog.pickerOptions) { option in
+                        Text(option.displayName).tag(option.code)
+                    }
+                }
+                .accessibilityIdentifier("tinyasr_language_picker")
+
+                if case .downloading(let progress, let message) = model.speechService.tinyAsrStatus {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ProgressView(value: progress)
+                        Text("\(Int((progress * 100).rounded()))% · \(message)")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                            .lineLimit(1)
+                    }
+                    .padding(.vertical, 2)
+                } else if !isCached {
+                    Button {
+                        YapHaptics.light()
+                        Task { await model.downloadTinyASRPack() }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "arrow.down.circle")
+                            Text("Download Pack · ~\(downloadMB) MB")
+                                .monospacedDigit()
+                        }
+                    }
+                    .disabled(model.isPrivacyLockOnOrUnknown || storage.isBusy)
+                    .accessibilityIdentifier("tinyasr_download_pack")
+                } else {
+                    LabeledContent("Pack Status") {
+                        Text(storage.reading.tinyAsrBytes > 0
+                            ? "Ready · \(YapByteSize.format(storage.reading.tinyAsrBytes))"
+                            : "Ready")
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    }
+                }
+
+                if case .failed(let reason) = model.speechService.tinyAsrStatus {
+                    Text(reason)
+                        .font(.footnote)
+                        .foregroundStyle(YapTheme.danger)
+                }
+
+                if storage.reading.tinyAsrBytes > 0, !model.speechService.tinyAsrStatus.isDownloading {
+                    Button(role: .destructive) {
+                        confirmingTinyASRRemoval = true
+                    } label: {
+                        Text("Remove TinyASR Packs · \(YapByteSize.format(storage.reading.tinyAsrBytes))")
+                            .monospacedDigit()
+                    }
+                    .disabled(storage.isBusy)
+                    .accessibilityIdentifier("tinyasr_remove_packs")
+                    .confirmationDialog(
+                        "Remove TinyASR Packs?",
+                        isPresented: $confirmingTinyASRRemoval,
+                        titleVisibility: .visible
+                    ) {
+                        Button("Remove", role: .destructive) {
+                            Task { await model.removeAllTinyASRPacks() }
+                        }
+                    } message: {
+                        Text("Downloaded TinyASR language packs are removed and dictation falls back to your selected tier above.")
+                    }
+                }
+            }
+        } header: {
+            Text("TinyASR (75 Languages)")
+        } footer: {
+            if model.isPrivacyLockOnOrUnknown && model.settings.tinyAsrEnabled && !isCached {
+                Text("Turn off Privacy Lock to download a TinyASR language pack. Until then, dictation uses your selected tier above.")
+            } else {
+                Text("Optional INT4 CPU models (~35 MB per pack) for Hindi, Indic, CJK, Arabic, and 75 languages. Runs fully on this iPhone; download a pack to activate.")
+            }
         }
     }
 

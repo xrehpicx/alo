@@ -1,5 +1,6 @@
 import SwiftUI
 import YapCore
+import YapTinyASR
 
 /// What a link asked of Dictation: a dictation to open, and how many times the Meetings
 /// tab was asked for from its top (`YapTabNavigation.rootResetToken`).
@@ -376,6 +377,9 @@ struct DictateContentView: View {
         if sync.shownComputeRoute.usesMac {
             let badge = sync.computeBadge
             if badge != YapProcessedBy.thisDevice { return badge }
+        }
+        if model.isTinyASRActive {
+            return "On device · TinyASR (\(YapTinyASRCatalog.shortDisplayName(for: model.settings.tinyAsrLanguage)))"
         }
         switch model.effectiveSpeechEngine {
         case .parakeetLocal: return "On device · Parakeet"

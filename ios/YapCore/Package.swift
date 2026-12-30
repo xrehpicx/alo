@@ -75,6 +75,12 @@ let package = Package(
         .library(
             name: "YapChangelog",
             targets: ["YapChangelog"]
+        ),
+        // Optional Telegram TinyASR 75-language CPU engine. Linked by the Yap app only:
+        // no extension carries its static library or downloads its packs.
+        .library(
+            name: "YapTinyASR",
+            targets: ["YapTinyASR"]
         )
     ],
     targets: [
@@ -137,9 +143,19 @@ let package = Package(
             name: "YapChangelog",
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
+        .binaryTarget(
+            name: "CTinyASR",
+            path: "Vendor/CTinyASR.xcframework"
+        ),
+        .target(
+            name: "YapTinyASR",
+            dependencies: ["YapCore", "CTinyASR"],
+            swiftSettings: [.swiftLanguageMode(.v5)],
+            linkerSettings: [.linkedLibrary("z")]
+        ),
         .testTarget(
             name: "YapCoreTests",
-            dependencies: ["YapCore", "YapVision", "YapTelemetry", "YapSemantics", "YapTrace", "YapSearch", "YapMesh", "YapCards", "YapSpaces", "YapWatch", "YapChangelog"],
+            dependencies: ["YapCore", "YapVision", "YapTelemetry", "YapSemantics", "YapTrace", "YapSearch", "YapMesh", "YapCards", "YapSpaces", "YapWatch", "YapChangelog", "YapTinyASR"],
             swiftSettings: [.swiftLanguageMode(.v5)]
         )
     ]

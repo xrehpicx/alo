@@ -703,6 +703,10 @@ public struct YapSettings: Codable, Equatable, Sendable {
     public var vocabulary: [YapVocabularyEntry]
     /// Includes tombstones. Use `activeSnippets` for anything user-facing.
     public var snippets: [YapSnippet]
+    /// Optional Telegram TinyASR CPU engine (75 languages, ~35 MB on-demand packs). Off by default.
+    public var tinyAsrEnabled: Bool
+    /// Selected TinyASR language code (e.g. `"en"`, `"hi"`, `"ja"`, or `"auto"`).
+    public var tinyAsrLanguage: String
 
     /// "Stay Ready For", in minutes. Every dictation pushes the end out again, so a short
     /// window is enough: the microphone is not left open for an hour after one sentence.
@@ -770,7 +774,9 @@ public struct YapSettings: Codable, Equatable, Sendable {
         soundEffectsEnabled: Bool = true,
         soundPack: YapSoundPack = .default,
         vocabulary: [YapVocabularyEntry] = YapSettings.defaultVocabulary,
-        snippets: [YapSnippet] = YapSettings.defaultSnippets
+        snippets: [YapSnippet] = YapSettings.defaultSnippets,
+        tinyAsrEnabled: Bool = false,
+        tinyAsrLanguage: String = "en"
     ) {
         self.speechEngine = speechEngine
         self.formatting = formatting
@@ -822,6 +828,8 @@ public struct YapSettings: Codable, Equatable, Sendable {
         self.soundPack = soundPack
         self.vocabulary = vocabulary
         self.snippets = snippets
+        self.tinyAsrEnabled = tinyAsrEnabled
+        self.tinyAsrLanguage = tinyAsrLanguage
     }
 
     /// Tolerant decoding so settings saved by an older build keep the user's
@@ -903,6 +911,8 @@ public struct YapSettings: Codable, Equatable, Sendable {
         soundPack = (try? c.decodeIfPresent(YapSoundPack.self, forKey: .soundPack)) ?? d.soundPack
         vocabulary = try c.decodeIfPresent([YapVocabularyEntry].self, forKey: .vocabulary) ?? d.vocabulary
         snippets = try c.decodeIfPresent([YapSnippet].self, forKey: .snippets) ?? d.snippets
+        tinyAsrEnabled = flag(.tinyAsrEnabled, d.tinyAsrEnabled)
+        tinyAsrLanguage = (try? c.decodeIfPresent(String.self, forKey: .tinyAsrLanguage)) ?? d.tinyAsrLanguage
     }
 
     public var activeVocabulary: [YapVocabularyEntry] {

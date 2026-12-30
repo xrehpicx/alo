@@ -686,6 +686,11 @@ final class YapAppModel: ObservableObject {
         YapMeetingPlaybackGate.shared.setLocked(loadedSettings.privacyLockEnabled)
         privacyShutter.setPrivacyLocked(loadedSettings.privacyLockEnabled)
         speechService.setPrivacyLocked(loadedSettings.privacyLockEnabled)
+        speechService.configureTinyASR(
+            enabled: loadedSettings.tinyAsrEnabled,
+            language: loadedSettings.tinyAsrLanguage,
+            vocabularyTerms: loadedSettings.activeVocabulary.map(\.replacement)
+        )
         YapOfflineTranslationService.shared.setPrivacyLocked(loadedSettings.privacyLockEnabled)
         sync.setPrivacyLocked(loadedSettings.privacyLockEnabled)
         yapperLock.say(loadedSettings.privacyLockEnabled)
@@ -5985,6 +5990,11 @@ final class YapAppModel: ObservableObject {
             recapEngine.clearCache()
         }
         retrySettingsSave(unless: store.saveSettings(settings, explicitUnlock: unlockWaitsToBeSaved))
+        speechService.configureTinyASR(
+            enabled: settings.tinyAsrEnabled,
+            language: settings.tinyAsrLanguage,
+            vocabularyTerms: settings.activeVocabulary.map(\.replacement)
+        )
         refreshSpeechVocabulary()
         refreshCatchUp()
         syncRemoteMacMirrorSwitch()
@@ -6116,6 +6126,40 @@ final class YapAppModel: ObservableObject {
         guard settings.modelTier != tier else { return }
         settings.selectModelTier(tier)
         saveSettings()
+    }
+
+    /// True when TinyASR is switched on and its selected language pack is cached on this iPhone.
+    var isTinyASRActive: Bool {
+        settings.tinyAsrEnabled && speechService.canUseTinyASR
+    }
+
+    func setTinyASREnabled(_ enabled: Bool) {
+        guard settings.tinyAsrEnabled != enabled else { return }
+        settings.tinyAsrEnabled = enabled
+        saveSettings()
+    }
+
+    func setTinyASRLanguage(_ language: String) {
+        guard settings.tinyAsrLanguage != language else { return }
+        settings.tinyAsrLanguage = language
+        saveSettings()
+    }
+
+    func downloadTinyASRPack() async {
+        let locked: @Sendable () -> Bool = { [store] in
+            store.loadPrivacyLockEnabled() || store.isPrivacyLockOnOrUnknown
+        }
+        _ = await speechService.downloadTinyASRPack(language: settings.tinyAsrLanguage, isPrivacyLocked: locked)
+        await modelStorage.refresh()
+    }
+
+    func removeAllTinyASRPacks() async {
+        await speechService.removeAllTinyASRPacks()
+        if settings.tinyAsrEnabled {
+            settings.tinyAsrEnabled = false
+            saveSettings()
+        }
+        await modelStorage.refresh()
     }
 
     /// Remembers the Catch-Up window for Yap, Yap Keyboard and the Live Activity.

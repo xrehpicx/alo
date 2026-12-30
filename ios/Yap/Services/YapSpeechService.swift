@@ -5,7 +5,40 @@ import Speech
 import FluidAudio
 import UIKit
 import YapCore
+import YapTinyASR
 import os
+
+/// Status of the optional local TinyASR CPU engine (75 languages, ~35 MB on-demand packs).
+enum TinyASRModelStatus: Equatable {
+    case notDownloaded
+    case downloading(progress: Double, message: String)
+    case ready(language: String)
+    case failed(String)
+
+    var label: String {
+        switch self {
+        case .notDownloaded:
+            return "Not downloaded"
+        case .downloading(let progress, let message):
+            let pct = Int(max(0, min(100, progress * 100)))
+            return "\(message) (\(pct)%)"
+        case .ready:
+            return "On this iPhone"
+        case .failed(let reason):
+            return reason
+        }
+    }
+
+    var isReady: Bool {
+        if case .ready = self { return true }
+        return false
+    }
+
+    var isDownloading: Bool {
+        if case .downloading = self { return true }
+        return false
+    }
+}
 
 /// Status of the local Parakeet Core ML model managed by FluidAudio 0.18.7.
 enum ParakeetModelStatus: Equatable {
@@ -284,6 +317,8 @@ private final class YapCaptureBox: @unchecked Sendable {
         case apple
         /// Recorded and nothing else. Apple's recognizer reads it once it is stopped.
         case appleBuffered
+        /// Recorded and read on-device by the optional TinyASR CPU engine once stopped.
+        case tinyASR
     }
 
     struct Snapshot {
@@ -1227,6 +1262,11 @@ final class YapSpeechService: NSObject, ObservableObject {
     private static let cpuFallbackIdleTime: TimeInterval = 180
 
     private let parakeetEngine = ParakeetLocalEngine()
+    private let tinyAsrEngine = YapTinyASREngine()
+    @Published private(set) var tinyAsrStatus: TinyASRModelStatus = .notDownloaded
+    private var tinyAsrEnabled = false
+    private var tinyAsrLanguage = "en"
+    private var tinyAsrContextTerms: [String] = []
     private let voiceActivity = YapVoiceActivityModel()
     private let synthesizer = AVSpeechSynthesizer()
     /// The audio engine and the audio session, on a queue of their own: nothing that
@@ -1394,6 +1434,100 @@ final class YapSpeechService: NSObject, ObservableObject {
     func releaseParakeet() async {
         await parakeetEngine.unload()
         parakeetStatus = .notDownloaded
+    }
+
+    // MARK: - TinyASR Optional CPU Model (75 Languages)
+
+    var canUseTinyASR: Bool {
+        tinyAsrEnabled && YapTinyASREngine.isCached(language: tinyAsrLanguage)
+    }
+
+    func configureTinyASR(enabled: Bool, language: String, vocabularyTerms: [String]) {
+        tinyAsrEnabled = enabled
+        tinyAsrLanguage = language
+        tinyAsrContextTerms = vocabularyTerms
+        refreshTinyASRStatus()
+    }
+
+    func refreshTinyASRStatus() {
+        if case .downloading = tinyAsrStatus { return }
+        if YapTinyASREngine.isCached(language: tinyAsrLanguage) {
+            tinyAsrStatus = .ready(language: tinyAsrLanguage)
+        } else {
+            tinyAsrStatus = .notDownloaded
+        }
+    }
+
+    @discardableResult
+    func downloadTinyASRPack(
+        language: String,
+        isPrivacyLocked: @escaping @Sendable () -> Bool
+    ) async -> Bool {
+        guard !isPrivacyLocked() else {
+            tinyAsrStatus = .failed(YapTinyASRError.privacyLocked.localizedDescription)
+            return false
+        }
+        tinyAsrLanguage = language
+        tinyAsrStatus = .downloading(progress: 0.04, message: "Preparing TinyASR")
+        do {
+            try await tinyAsrEngine.prepare(
+                language: language,
+                allowDownload: true,
+                isPrivacyLocked: isPrivacyLocked
+            ) { [weak self] progress, message in
+                Task { @MainActor [weak self] in
+                    guard let self, case .downloading = self.tinyAsrStatus else { return }
+                    self.tinyAsrStatus = .downloading(progress: progress, message: message)
+                }
+            }
+            try Task.checkCancellation()
+            tinyAsrStatus = .ready(language: language)
+            yapLog(.audio, "tinyasr.ready", ["lang": language])
+            return true
+        } catch {
+            if Task.isCancelled || error is CancellationError {
+                refreshTinyASRStatus()
+            } else {
+                yapLog(.audio, "tinyasr.failed", ["code": YapDiagnosticLog.code(for: error)])
+                tinyAsrStatus = .failed(error.localizedDescription)
+            }
+            return false
+        }
+    }
+
+    func removeAllTinyASRPacks() async {
+        try? await tinyAsrEngine.removeAllPacks()
+        tinyAsrStatus = .notDownloaded
+    }
+
+    private func transcribeWithTinyASR(_ samples: [Float]) async -> String? {
+        let language = tinyAsrLanguage
+        let terms = tinyAsrContextTerms
+        let startedAt = CFAbsoluteTimeGetCurrent()
+        do {
+            let text = try await tinyAsrEngine.transcribe(
+                samples: samples,
+                language: language,
+                contextTerms: terms,
+                allowDownload: false,
+                isPrivacyLocked: {
+                    YapSharedStore.shared.loadPrivacyLockEnabled() || YapSharedStore.shared.isPrivacyLockOnOrUnknown
+                }
+            )
+            yapLog(.audio, "transcribe.path", [
+                "path": "tinyasr",
+                "lang": language,
+                "ms": Int((CFAbsoluteTimeGetCurrent() - startedAt) * 1000),
+                "audio_ms": Int(Double(samples.count) / YapCaptureBox.sampleRate * 1000)
+            ])
+            return text
+        } catch {
+            yapLog(.audio, "tinyasr.fallback", [
+                "lang": language,
+                "code": YapDiagnosticLog.code(for: error)
+            ])
+            return nil
+        }
     }
 
     // MARK: - Permissions
@@ -2755,11 +2889,12 @@ final class YapSpeechService: NSObject, ObservableObject {
             }
             guard self.active?.id == id, self.active?.isStopping == false else { return }
 
-            let useParakeet = preferredEngine == .parakeetLocal && self.parakeetStatus.isReady
+            let useTinyASR = self.canUseTinyASR
+            let useParakeet = !useTinyASR && preferredEngine == .parakeetLocal && self.parakeetStatus.isReady
             // Whether anything is recognized while the user talks is decided by
             // `livePartials` alone, not by which engine is in use.
             let captureMode = YapDictationCaptureMode.resolve(livePartials: livePartials, usesParakeet: useParakeet)
-            if !useParakeet {
+            if !useParakeet && !useTinyASR {
                 guard await Self.requestSpeechAuthorization() else {
                     yapLog(.audio, "speech_recognition.denied")
                     self.fail(id: id, message: "Speech Recognition is off. Turn it on in Settings → alo, or download Parakeet.")
@@ -2790,32 +2925,37 @@ final class YapSpeechService: NSObject, ObservableObject {
             let stream = usesPairedMac ? self.pairedMacCompute?.openStream(.dictation) : nil
             let loadsLocalModelNow = !(stream?.skipsEagerLocalModelLoad ?? false)
             let generation: Int
-            switch captureMode {
-            case .liveParakeet, .bufferedParakeet:
-                self.active?.engine = .parakeetLocal
-                generation = self.box.begin(mode: .parakeet, paused: startsPaused, touchDownUptime: touchDownUptime)
-                if loadsLocalModelNow {
-                    self.startLocalRecognition(id: id, captureMode: captureMode)
+            if useTinyASR {
+                self.active?.engine = preferredEngine
+                generation = self.box.begin(mode: .tinyASR, paused: startsPaused, touchDownUptime: touchDownUptime)
+            } else {
+                switch captureMode {
+                case .liveParakeet, .bufferedParakeet:
+                    self.active?.engine = .parakeetLocal
+                    generation = self.box.begin(mode: .parakeet, paused: startsPaused, touchDownUptime: touchDownUptime)
+                    if loadsLocalModelNow {
+                        self.startLocalRecognition(id: id, captureMode: captureMode)
+                    }
+                case .bufferedSystem:
+                    // The same for Apple's recognizer: the audio is only recorded, and read
+                    // from the buffer once the dictation is stopped. No recognition request
+                    // is open while the user talks.
+                    self.active?.engine = .appleOnDevice
+                    guard YapUtteranceRecognizer.canReadDictation else {
+                        yapLog(.audio, "speech_recognition.unavailable")
+                        self.fail(id: id, message: "On-device speech recognition isn't available right now.")
+                        return
+                    }
+                    generation = self.box.begin(mode: .appleBuffered, paused: startsPaused, touchDownUptime: touchDownUptime)
+                case .liveSystem:
+                    self.active?.engine = .appleOnDevice
+                    guard let begun = self.startAppleRecognition(
+                        id: id,
+                        paused: startsPaused,
+                        touchDownUptime: touchDownUptime
+                    ) else { return }
+                    generation = begun
                 }
-            case .bufferedSystem:
-                // The same for Apple's recognizer: the audio is only recorded, and read
-                // from the buffer once the dictation is stopped. No recognition request
-                // is open while the user talks.
-                self.active?.engine = .appleOnDevice
-                guard YapUtteranceRecognizer.canReadDictation else {
-                    yapLog(.audio, "speech_recognition.unavailable")
-                    self.fail(id: id, message: "On-device speech recognition isn't available right now.")
-                    return
-                }
-                generation = self.box.begin(mode: .appleBuffered, paused: startsPaused, touchDownUptime: touchDownUptime)
-            case .liveSystem:
-                self.active?.engine = .appleOnDevice
-                guard let begun = self.startAppleRecognition(
-                    id: id,
-                    paused: startsPaused,
-                    touchDownUptime: touchDownUptime
-                ) else { return }
-                generation = begun
             }
             self.active?.captureGeneration = generation
             if let stream {
@@ -2826,7 +2966,7 @@ final class YapSpeechService: NSObject, ObservableObject {
             self.startVoiceActivityLoop(generation: generation)
             self.startLevelTimer()
             yapLog(.audio, "capture.started", [
-                "engine": useParakeet ? "parakeet" : "apple",
+                "engine": useTinyASR ? "tinyasr" : (useParakeet ? "parakeet" : "apple"),
                 "live_partials": livePartials,
                 "to_mac": stream != nil,
                 "local_model": loadsLocalModelNow,
@@ -2973,6 +3113,18 @@ final class YapSpeechService: NSObject, ObservableObject {
                 "audio_ms": Int(Double(samples.count) / YapCaptureBox.sampleRate * 1000)
             ])
             return reading
+        case .tinyASR:
+            guard samples.count >= 1_600 else { return OnDeviceReading(text: "", engine: dictation.engine) }
+            if let text = await transcribeWithTinyASR(samples) {
+                return OnDeviceReading(text: text, engine: dictation.engine, path: .cpu)
+            }
+            if canUseParakeet(dictation.engine) {
+                let result = await transcribeWithParakeet(
+                    samples, liveTranscript: dictation.latestText, allowsSystem: true)
+                return OnDeviceReading(text: result.text, engine: result.engine, path: result.path)
+            }
+            let text = await transcribeBufferWithSystem(samples, isIsland: !dictation.livePartials)
+            return OnDeviceReading(text: text, engine: .appleOnDevice, path: .system)
         case .idle:
             // Stopped before capture began (still waiting on a permission prompt).
             return OnDeviceReading(text: "", engine: dictation.engine)
@@ -3058,6 +3210,9 @@ final class YapSpeechService: NSObject, ObservableObject {
     /// was thrown away once is not sent anywhere.
     func read(_ recording: YapCancelledRecording) async -> String {
         if let scripted = recording.scripted { return scripted }
+        if canUseTinyASR, let text = await transcribeWithTinyASR(recording.samples) {
+            return text
+        }
         guard recording.usesParakeet else {
             let text = await transcribeBufferWithSystem(recording.samples, isIsland: false)
             return text.isEmpty ? recording.liveTranscript : text
@@ -3277,6 +3432,9 @@ final class YapSpeechService: NSObject, ObservableObject {
     /// A voice note that somebody sent, read on this iPhone and nowhere else. Nil when nothing was made out.
     func readNote(_ samples: [Float], preferred: YapSpeechEngine) async -> (text: String, engine: YapSpeechEngine)? {
         guard samples.count >= 1_600 else { return nil }
+        if canUseTinyASR, let text = await transcribeWithTinyASR(samples) {
+            return text.isEmpty ? nil : (text, preferred)
+        }
         if canUseParakeet(preferred) {
             let read = await transcribeWithParakeet(samples, liveTranscript: "", allowsSystem: true)
             return read.text.isEmpty ? nil : (read.text, read.engine)
