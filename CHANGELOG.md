@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.116 · Dec 30, 2026
+
+- **Live Dictation Final-Edit Verification (macOS):**
+  - Handles in-place OS and rich-editor substitutions—smart quotes/apostrophes, line separators, and sentence-start auto-capitalization—when verifying live drafts in alo so final edits apply cleanly in place instead of falling back to copy (while still rejecting mid-word and mid-sentence edits).
+  - Adds sharper zero-PII verification diagnostics and improved multi-paragraph paste readback (including normalized line endings and trailing-space trimming at field end).
+
 ## 0.1.115 · Dec 29, 2026
 
 - **Morphing `alo` SVG Menu Bar Icon (macOS):**
