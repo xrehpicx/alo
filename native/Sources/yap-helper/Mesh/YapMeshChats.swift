@@ -28,7 +28,8 @@ open class YapMeshChats: ObservableObject, @unchecked Sendable {
     private(set) var turn = 0
     private var isReloading = false
     private var isStale = false
-    private var isChangePending = false
+    private var isChangeCoolingDown = false
+    private var hasPendingChange = false
     private let threads = NSHashTable<YapMeshThread>.weakObjects()
 
     public init(engine: YapMeshEngine) {
@@ -59,7 +60,8 @@ open class YapMeshChats: ObservableObject, @unchecked Sendable {
     /// What goes besides what is in here: a recording, a photo that is being looked at.
     open func letGo() {
         turn += 1
-        isChangePending = false
+        isChangeCoolingDown = false
+        hasPendingChange = false
         YapMeshRichText.clearCache()
         if !conversations.isEmpty { conversations = [] }
         if status != YapMeshStatus() { status = YapMeshStatus() }
@@ -74,16 +76,25 @@ open class YapMeshChats: ObservableObject, @unchecked Sendable {
 
     private func changed() {
         guard !isLocked else { return }
-        guard !isChangePending else { return }
-        isChangePending = true
+        if isChangeCoolingDown {
+            hasPendingChange = true
+            return
+        }
+        flushChange()
+    }
+
+    private func flushChange() {
+        guard !isLocked else { return }
+        isChangeCoolingDown = true
+        hasPendingChange = false
+        revision += 1
+        reload()
+        threads.allObjects.forEach { $0.reload() }
         let turn = turn
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.016) { [weak self] in
-            guard let self, self.isChangePending else { return }
-            self.isChangePending = false
-            guard !self.isLocked, self.turn == turn else { return }
-            self.revision += 1
-            self.reload()
-            self.threads.allObjects.forEach { $0.reload() }
+            guard let self, self.turn == turn, !self.isLocked else { return }
+            self.isChangeCoolingDown = false
+            if self.hasPendingChange { self.flushChange() }
         }
     }
 
