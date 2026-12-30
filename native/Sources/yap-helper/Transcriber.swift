@@ -1,3 +1,4 @@
+import Accelerate
 import AVFoundation
 import CoreML
 import FluidAudio
@@ -773,6 +774,66 @@ actor Transcriber {
     /// Plain ASR with word times (seconds from the start of `samples`), for Quick Catch-Up's
     /// live tail. Models without token timings return the text and no words. Nil when a
     /// streaming take holds the recognizer, or could take it over halfway through this call.
+    /// Gently normalizes quiet microphone recordings (e.g. `-45 dBFS` RMS / `-27 dBFS` peak)
+    /// toward nominal `-20 dBFS` active speech level before ASR, capped at `+18 dB` (`8×`) with
+    /// a `-3.1 dBFS` (`0.70`) peak ceiling. Returns `samples` unchanged when already well-leveled
+    /// or when the signal looks like pure silence / steady background noise without speech.
+    static func normalizeSpeechGain(_ samples: [Float], sampleRate: Double = 16_000) -> [Float] {
+        let frameSize = max(160, Int((sampleRate * 0.020).rounded()))
+        guard samples.count >= frameSize else { return samples }
+
+        var peak: Float = 0
+        vDSP_maxmgv(samples, 1, &peak, vDSP_Length(samples.count))
+        guard peak.isFinite, peak >= 0.004, peak < 0.50 else { return samples }
+
+        var overallRMS: Float = 0
+        vDSP_rmsqv(samples, 1, &overallRMS, vDSP_Length(samples.count))
+        guard overallRMS.isFinite, overallRMS > 0 else { return samples }
+
+        let frameCount = samples.count / frameSize
+        var frameRMS = [Float](repeating: 0, count: frameCount)
+        samples.withUnsafeBufferPointer { buf in
+            guard let base = buf.baseAddress else { return }
+            for i in 0..<frameCount {
+                var rms: Float = 0
+                vDSP_rmsqv(base + i * frameSize, 1, &rms, vDSP_Length(frameSize))
+                frameRMS[i] = rms
+            }
+        }
+
+        let sorted = frameRMS.sorted()
+        let noiseFloor = sorted[min(sorted.count - 1, sorted.count / 10)]
+        let activeThreshold = max(noiseFloor * 2.0, peak * 0.15, 0.002)
+        var activeSqSum: Double = 0
+        var activeCount = 0
+        for rms in frameRMS where rms >= activeThreshold {
+            activeSqSum += Double(rms) * Double(rms)
+            activeCount += 1
+        }
+        let activeRMS: Float
+        if activeCount > 0 {
+            activeRMS = Float(sqrt(activeSqSum / Double(activeCount)))
+        } else {
+            activeRMS = sorted[min(sorted.count - 1, (sorted.count * 85) / 100)]
+        }
+
+        // Guard against amplifying flat steady room hiss / fan noise with no speech envelope.
+        guard activeRMS >= 0.0025, activeRMS < 0.075 else { return samples }
+        let snr = activeRMS / max(noiseFloor, 1e-6)
+        let crest = peak / max(overallRMS, 1e-6)
+        guard snr >= 2.2 || crest >= 2.4 else { return samples }
+
+        let targetActiveRMS: Float = 0.10 // -20 dBFS
+        let peakCeiling: Float = 0.70     // -3.1 dBFS
+        let maxGain: Float = 8.0          // +18 dB
+        var gain = min(targetActiveRMS / activeRMS, peakCeiling / peak, maxGain)
+        guard gain.isFinite, gain >= 1.25 else { return samples }
+
+        var normalized = [Float](repeating: 0, count: samples.count)
+        vDSP_vsmul(samples, 1, &gain, &normalized, 1, vDSP_Length(samples.count))
+        return normalized
+    }
+
     func transcribeWithWordTimes(_ samples: [Float]) async throws -> QuickRecapLiveASRResult? {
         guard activeStreamingGeneration == nil, streaming == nil || lab != nil else { return nil }
         guard let tdt else {
@@ -780,7 +841,7 @@ actor Transcriber {
         }
         try Task.checkCancellation()
         let duration = Double(samples.count) / 16_000
-        var padded = samples
+        var padded = Self.normalizeSpeechGain(samples)
         if padded.count < Transcriber.minimumSamples {
             padded.append(contentsOf: [Float](repeating: 0, count: Transcriber.minimumSamples - padded.count))
         }
@@ -821,7 +882,7 @@ actor Transcriber {
         let options = takeOptions ?? self.options
         try Task.checkCancellation()
         let originalCount = samples.count
-        var samples = samples
+        var samples = Self.normalizeSpeechGain(samples)
         if samples.count < Transcriber.minimumSamples {
             samples.append(contentsOf: [Float](repeating: 0, count: Transcriber.minimumSamples - samples.count))
         }

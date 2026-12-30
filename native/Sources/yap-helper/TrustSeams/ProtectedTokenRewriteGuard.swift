@@ -257,7 +257,13 @@ public enum ProtectedTokenRewriteGuard {
             let now = new[pair] ?? (0, 0)
             if was.first > 0, was.second > 0 {
                 hasBoth = true
-                if now != was, !particlePairs.contains(pair) { return false }
+                if now != was, !particlePairs.contains(pair) {
+                    let onlyDroppedSpokenYesFiller = pair == yesNoPair
+                        && now.second == was.second
+                        && now.first < was.first
+                        && before.words.filter({ $0 == "yes" }).count == after.words.filter({ $0 == "yes" }).count
+                    if !onlyDroppedSpokenYesFiller { return false }
+                }
             }
             if now.first < was.first && now.second > was.second || now.first > was.first && now.second < was.second { return false }
         }
@@ -799,6 +805,8 @@ public enum ProtectedTokenRewriteGuard {
     ]
     /// The first four of them.
     private static let particlePairs = 0..<4
+    /// Index of `("yes yeah yep yup", "no nope nah")` in `opposites`.
+    private static let yesNoPair = 5
     fileprivate static let sidesOfWords: [String: [(pair: Int, isFirst: Bool)]] = {
         var result: [String: [(pair: Int, isFirst: Bool)]] = [:]
         for (pair, words) in opposites.enumerated() {

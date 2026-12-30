@@ -203,8 +203,8 @@ final class YapDisfluencyCleaner: @unchecked Sendable {
         // drop the entire false-start sentence cleanly (and capitalize the replacement sentence)
         // or revert partial non-filler deletions so we never emit a half-deleted garbled fragment.
         if isJointModel {
-            applySentenceAtomicRepairGate(words: words, preds: &preds)
-            applyDeletionSafetyVetoes(words: words, preds: &preds, rawDeleted: rawDeleted)
+            let atomicDropped = applySentenceAtomicRepairGate(words: words, preds: &preds)
+            applyDeletionSafetyVetoes(words: words, preds: &preds, rawDeleted: rawDeleted, atomicDropped: atomicDropped)
         }
 
         // 1) Filter kept words and apply action head (KEEP / DELETE / STRIP_COMMA / CAPITALIZE).
@@ -265,8 +265,10 @@ final class YapDisfluencyCleaner: @unchecked Sendable {
     /// Enforces all-or-nothing sentence deletion when the neural tagger predicts a multi-word
     /// false-start repair on a short non-final sentence (2...10 words). Normal filler-word
     /// deletions ("Um", "like", "you know") stay untouched.
-    private func applySentenceAtomicRepairGate(words: [String], preds: inout [WordPrediction]) {
-        guard words.count >= 4 else { return }
+    @discardableResult
+    private func applySentenceAtomicRepairGate(words: [String], preds: inout [WordPrediction]) -> Set<Int> {
+        var atomicDropped: Set<Int> = []
+        guard words.count >= 4 else { return atomicDropped }
         var sentences: [Range<Int>] = []
         var start = 0
         for i in 0..<words.count {
@@ -279,7 +281,7 @@ final class YapDisfluencyCleaner: @unchecked Sendable {
         if start < words.count {
             sentences.append(start..<words.count)
         }
-        guard sentences.count >= 2 else { return }
+        guard sentences.count >= 2 else { return atomicDropped }
 
         for sIdx in 0..<(sentences.count - 1) {
             let range = sentences[sIdx]
@@ -317,6 +319,7 @@ final class YapDisfluencyCleaner: @unchecked Sendable {
             if shouldDropWholeSentence {
                 for i in range {
                     preds[i].action = 1
+                    atomicDropped.insert(i)
                 }
                 // Ensure the replacement sentence opens capitalized if it was lowercase.
                 let nextFirst = nextRange.lowerBound
@@ -334,6 +337,7 @@ final class YapDisfluencyCleaner: @unchecked Sendable {
                 }
             }
         }
+        return atomicDropped
     }
 
     private static let protectedNegations: Set<String> = [
@@ -486,48 +490,129 @@ final class YapDisfluencyCleaner: @unchecked Sendable {
         "guess", "believe", "mean", "meant", "hope", "suppose", "assume", "say", "said", "can", "could",
         "should", "would", "will", "have", "had", "am", "are", "was", "were",
     ]
+    private static let seamConjunctions: Set<String> = [
+        "and", "but", "or", "so", "that", "because", "if", "when", "while", "though", "although",
+    ]
+    private static let seamAuxiliaries: Set<String> = [
+        "can", "could", "will", "would", "should", "must", "may", "might",
+        "is", "are", "was", "were", "has", "have", "had", "do", "does", "did",
+    ]
+    private static let spanSubjectHeads: Set<String> = [
+        "i", "we", "you", "they", "them", "he", "she", "it", "this", "that", "these", "those",
+        "all", "both", "some", "most", "none", "each", "everyone", "someone", "nobody", "people",
+    ]
+    private static let protectedQuantifierSpans: Set<[String]> = [
+        ["all", "of"],
+        ["all", "of", "them"],
+        ["all", "of", "us"],
+        ["all", "of", "you"],
+        ["all", "of", "it"],
+        ["all", "of", "these"],
+        ["all", "of", "those"],
+        ["both", "of", "them"],
+        ["both", "of", "us"],
+        ["some", "of", "them"],
+        ["most", "of", "them"],
+        ["none", "of", "them"],
+        ["each", "of", "them"],
+        ["one", "of", "them"],
+    ]
 
-    /// Post-condition safety vetoes on single-word neural deletions:
-    /// 1) Never drop a negation or numeric token outside an atomic whole-sentence drop.
-    /// 2) Never drop a word if doing so creates a brand-new adjacent duplicate ("going on and on" -> "going on on").
-    /// 3) Never drop a verb right after a kept subject pronoun when doing so orphans the pronoun next to another
-    ///    subject/contraction (or when thresholding split a raw `(subject, verb)` deletion like `"I [think] it's"`).
-    private func applyDeletionSafetyVetoes(words: [String], preds: inout [WordPrediction], rawDeleted: [Bool]) {
-        for i in 0..<words.count where preds[i].action == 1 {
-            // Leave multi-word contiguous deletions (e.g. whole-sentence atomic drops) alone.
-            let prevDeleted = i > 0 && preds[i - 1].action == 1
-            let nextDeleted = i + 1 < words.count && preds[i + 1].action == 1
-            if prevDeleted || nextDeleted { continue }
-
-            let bare = words[i].lowercased()
+    static func safeDeletionMask(
+        words: [String], deleted: [Bool], rawDeleted: [Bool], atomicDropped: Set<Int> = []
+    ) -> [Bool] {
+        guard words.count == deleted.count, words.count == rawDeleted.count else { return deleted }
+        var out = deleted
+        let bareWords = words.map {
+            $0.lowercased()
                 .replacingOccurrences(of: "’", with: "'")
                 .trimmingCharacters(in: .punctuationCharacters)
+        }
+
+        var idx = 0
+        while idx < words.count {
+            guard out[idx] else { idx += 1; continue }
+            var end = idx
+            while end + 1 < words.count && out[end + 1] { end += 1 }
+            let spanLen = end - idx + 1
+            if spanLen >= 2 {
+                let isAtomic = (idx...end).allSatisfy { atomicDropped.contains($0) }
+                if !isAtomic {
+                    let spanBare = Array(bareWords[idx...end])
+                    let isPureFillerSpan = spanBare.allSatisfy { Self.atomicSkipFillers.contains($0) }
+                    let isImmediateRepeat: Bool = {
+                        if idx >= spanLen && Array(bareWords[(idx - spanLen)..<idx]) == spanBare { return true }
+                        if end + spanLen < words.count && Array(bareWords[(end + 1)...(end + spanLen)]) == spanBare { return true }
+                        return false
+                    }()
+                    if !isPureFillerSpan && !isImmediateRepeat {
+                        var shouldVeto = false
+                        let nextWindowEnd = min(words.count - 1, end + spanLen + 1)
+                        let followingNegs = end + 1 <= nextWindowEnd
+                            ? Set(bareWords[(end + 1)...nextWindowEnd].filter { Self.protectedNegations.contains($0) })
+                            : Set<String>()
+                        if spanBare.contains(where: { Self.protectedNegations.contains($0) && !followingNegs.contains($0) }) {
+                            shouldVeto = true
+                        }
+                        if !shouldVeto && Self.protectedQuantifierSpans.contains(spanBare) {
+                            shouldVeto = true
+                        }
+                        if !shouldVeto && idx > 0 && end + 1 < words.count {
+                            let prevBare = bareWords[idx - 1]
+                            let nextBare = bareWords[end + 1]
+                            let prevEndsSentence = words[idx - 1].last.map { ".!?".contains($0) } ?? false
+                            if !prevEndsSentence
+                                && Self.seamConjunctions.contains(prevBare)
+                                && Self.seamAuxiliaries.contains(nextBare)
+                                && spanBare.contains(where: { Self.spanSubjectHeads.contains($0) })
+                            {
+                                shouldVeto = true
+                            }
+                        }
+                        if shouldVeto {
+                            for j in idx...end { out[j] = false }
+                        }
+                    }
+                }
+            }
+            idx = end + 1
+        }
+
+        for i in 0..<words.count where out[i] {
+            let prevDeleted = i > 0 && out[i - 1]
+            let nextDeleted = i + 1 < words.count && out[i + 1]
+            if prevDeleted || nextDeleted { continue }
+
+            let bare = bareWords[i]
             if Self.protectedNegations.contains(bare) || bare.contains(where: \.isNumber) {
-                preds[i].action = 0
+                out[i] = false
                 continue
             }
             if i > 0 && i + 1 < words.count {
-                let prevBare = words[i - 1].lowercased()
-                    .replacingOccurrences(of: "’", with: "'")
-                    .trimmingCharacters(in: .punctuationCharacters)
-                let nextBare = words[i + 1].lowercased()
-                    .replacingOccurrences(of: "’", with: "'")
-                    .trimmingCharacters(in: .punctuationCharacters)
-                // Allow dropping pure speech fillers ("that, like, that" -> "that that" for stutter cleanup),
-                // but never drop a real conjunction/word ("going on and on" -> "going on on").
+                let prevBare = bareWords[i - 1]
+                let nextBare = bareWords[i + 1]
                 if !prevBare.isEmpty && prevBare == nextBare && bare != prevBare && !Self.atomicSkipFillers.contains(bare) {
-                    preds[i].action = 0
+                    out[i] = false
                     continue
                 }
-                // Never split a subject+verb pair leaving an orphaned pronoun before another clause starter
-                // (e.g. "the I [think] it's" -> "the I it's").
                 if Self.subjectPronouns.contains(prevBare) && Self.subjectBoundVerbs.contains(bare),
                     rawDeleted[i - 1] || Self.clauseStartersAfterVerb.contains(nextBare)
                 {
-                    preds[i].action = 0
+                    out[i] = false
                     continue
                 }
             }
+        }
+        return out
+    }
+
+    private func applyDeletionSafetyVetoes(
+        words: [String], preds: inout [WordPrediction], rawDeleted: [Bool], atomicDropped: Set<Int>
+    ) {
+        let safe = Self.safeDeletionMask(
+            words: words, deleted: preds.map { $0.action == 1 }, rawDeleted: rawDeleted, atomicDropped: atomicDropped)
+        for i in 0..<preds.count where preds[i].action == 1 && !safe[i] {
+            preds[i].action = 0
         }
     }
 

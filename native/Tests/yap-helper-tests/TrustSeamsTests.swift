@@ -135,7 +135,8 @@ final class TrustSeamsTests: XCTestCase {
             ("turn wifi on and bluetooth off", "Turn wifi on and Bluetooth off."), ("the door is closed", "The door is closed."),
             ("yes um we should start before lunch and stop after dinner", "Yes, we should start before lunch and stop after dinner."),
             ("he enable the camera", "He enabled the camera."), ("she is off monday on account of rain", "She is off on Monday on account of rain."),
-            ("the right answer is on the left", "The right answer is on the left."), ("lets go out after we are done", "Let's go out after we're done.")
+            ("the right answer is on the left", "The right answer is on the left."), ("lets go out after we are done", "Let's go out after we're done."),
+            ("they have no bias and yeah then we can take the findings", "They have no bias, and then we can take the findings.")
         ] {
             assertAccepted(one, other)
         }

@@ -21,9 +21,15 @@ enum LiteralCodeGuard {
         }
         // In the order they were said: "rename fooBar to bazQux" is not "rename bazQux to fooBar".
         // Tokens the polish spelled out itself ("api" to "API") are new, and do not count.
+        // A fused all-caps acronym ("UIUX") may also be cleanly separated with a slash ("UI/UX").
         let needed = exactTokens(in: input)
         let known = Set(needed)
-        guard exactTokens(in: output).filter(known.contains) == needed else { return "literal_token" }
+        let matchedOutput = exactTokens(in: output).compactMap { token -> String? in
+            if known.contains(token) { return token }
+            if let fused = fusedAllCapsMatch(for: token, in: known) { return fused }
+            return nil
+        }
+        guard matchedOutput == needed else { return "literal_token" }
         // Plain numbers may be written another way, but not trade places.
         let (saidNumbers, writtenNumbers) = (plainNumbers(in: input), plainNumbers(in: output))
         if saidNumbers != writtenNumbers, saidNumbers.sorted() == writtenNumbers.sorted() { return "literal_token" }
@@ -78,6 +84,19 @@ enum LiteralCodeGuard {
         }
         if letters.count >= 2, letters.allSatisfy(\.isUppercase) { return true }
         return token.dropFirst().contains(where: \.isUppercase) && token.contains(where: \.isLowercase)
+    }
+
+    /// Matches a slash-separated all-caps acronym pair (e.g. `UI/UX`, `CI/CD`) back to a fused
+    /// all-caps token (`UIUX`, `CICD`) present in the input so formatting `UIUX` -> `UI/UX` never
+    /// rejects an entire technical polish.
+    private static func fusedAllCapsMatch(for token: String, in known: Set<String>) -> String? {
+        guard token.contains("/") else { return nil }
+        let parts = token.split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 2,
+            parts.allSatisfy({ $0.count >= 2 && $0.allSatisfy { $0.isLetter && $0.isUppercase } })
+        else { return nil }
+        let fused = parts.joined()
+        return known.contains(fused) ? fused : nil
     }
 
     private static func words(in text: String) -> [String] {

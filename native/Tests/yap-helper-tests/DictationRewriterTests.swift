@@ -643,4 +643,66 @@ extension DictationRewriterTests {
                 formattingRaw: true, hints: [(heard: "broad", intended: "prod")]),
             .accept)
     }
+
+    func testRestoresUnpromptedAllCapsEnglishVerbsWhileKeepingHttpAndSqlMethods() {
+        let input = "Also just do a get neon to just use the thing once and review the UX."
+        let llmOutput = "Also, just do a GET neon to just use the thing once and review the UX."
+        let repaired = DictationRewriter.stripDelimiters(llmOutput, original: input)
+        XCTAssertEqual(repaired, "Also, just do a get neon to just use the thing once and review the UX.")
+        let guarded = DictationRewriter.guarded(response: llmOutput, for: input, literal: true)
+        XCTAssertEqual(guarded.verdict, .accept)
+        XCTAssertEqual(guarded.text, repaired)
+
+        // Genuine HTTP/SQL/route contexts stay uppercase.
+        for (orig, out) in [
+            ("send a get request to the endpoint", "Send a GET request to the endpoint."),
+            ("use http post for the payload", "Use HTTP POST for the payload."),
+            ("hit get /api/v1/users", "Hit GET /api/v1/users."),
+            ("run a sql select query on the table", "Run a SQL SELECT query on the table."),
+            ("send a GET request", "Send a GET request."),
+        ] {
+            XCTAssertEqual(DictationRewriter.stripDelimiters(out, original: orig), out, orig)
+        }
+    }
+
+    func testAcceptsMissingApostropheContractionsAndCompoundStemNormalization() {
+        XCTAssertEqual(
+            DictationRewriter.validate(
+                input: "thats why theyre already here and weve tested the emails",
+                output: "That's why they're already here, and we've tested the e-mail."),
+            .accept)
+    }
+
+    func testNormalizeSpeechGainBoostsQuietSpeechWithoutAmplifyingSilenceOrSteadyHiss() {
+        // 1) Quiet speech burst (~ -45 dBFS overall / -27 dBFS peak, matching real quiet MacBook mics)
+        let sampleRate = 16_000.0
+        var quietSpeech = [Float](repeating: 0, count: 32_000) // 2 seconds
+        for i in 0..<quietSpeech.count {
+            // 0.6s quiet room floor + 1.0s quiet speech burst + 0.4s quiet floor
+            let isSpeech = i >= 9_600 && i < 25_600
+            let amp: Float = isSpeech ? 0.042 : 0.0006
+            let env: Float = isSpeech ? (0.4 + 0.6 * abs(sin(Float(i) * 0.002))) : 1.0
+            quietSpeech[i] = amp * env * sin(Float(i) * 0.08)
+        }
+        let boosted = Transcriber.normalizeSpeechGain(quietSpeech, sampleRate: sampleRate)
+        let inPeak = quietSpeech.map(abs).max() ?? 0
+        let outPeak = boosted.map(abs).max() ?? 0
+        XCTAssertGreaterThan(outPeak, inPeak * 3.0, "quiet speech should be lifted significantly")
+        XCTAssertLessThanOrEqual(outPeak, 0.701, "must stay below peak ceiling")
+        XCTAssertLessThanOrEqual(outPeak / max(inPeak, 1e-6), 8.01, "gain must stay capped at +18 dB")
+
+        // 2) Already-healthy speech level is returned untouched.
+        var healthy = [Float](repeating: 0, count: 16_000)
+        for i in 0..<healthy.count { healthy[i] = 0.25 * sin(Float(i) * 0.08) }
+        XCTAssertEqual(Transcriber.normalizeSpeechGain(healthy, sampleRate: sampleRate), healthy)
+
+        // 3) Pure silence / ultra-quiet floor is untouched.
+        let silence = [Float](repeating: 0.0005, count: 16_000)
+        XCTAssertEqual(Transcriber.normalizeSpeechGain(silence, sampleRate: sampleRate), silence)
+
+        // 4) Steady constant-level hum/fan noise (SNR ~ 1.0, low crest ~ 1.41) is NOT amplified.
+        var steadyHum = [Float](repeating: 0, count: 16_000)
+        for i in 0..<steadyHum.count { steadyHum[i] = 0.01 * sin(Float(i) * 0.05) }
+        XCTAssertEqual(Transcriber.normalizeSpeechGain(steadyHum, sampleRate: sampleRate), steadyHum)
+    }
 }

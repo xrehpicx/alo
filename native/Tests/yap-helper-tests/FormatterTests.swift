@@ -1318,4 +1318,50 @@ extension FormatterTests {
         // Regression check for formatter rule safety on comma-heavy "I mean" clause.
         XCTAssertFalse(Formatter.format("It's true, I mean, the dogs and cats, stuff,").isEmpty)
     }
+
+    func testFusedTechAcronymsAreSeparated() {
+        assertFormats("Throw it at Opus because it's all UIUX related.", "Throw it at Opus because it's all UI/UX related.")
+        assertFormats("Fix the CICD pipeline today.", "Fix the CI/CD pipeline today.")
+    }
+
+    func testMultiWordDeletionSafetyVetoesProtectSubjectsQuantifiersAndNegations() {
+        // 1) Quantifier/subject drop leaving broken `and + [DEL: all of them] + can` seam must be vetoed.
+        let seamWords = ["review", "the", "UX", "and", "all", "of", "them", "can", "just", "do", "it."]
+        var seamDel = [Bool](repeating: false, count: seamWords.count)
+        seamDel[4] = true; seamDel[5] = true; seamDel[6] = true // "all of them"
+        let seamSafe = DisfluencyCleaner.safeDeletionMask(words: seamWords, deleted: seamDel, rawDeleted: seamDel)
+        XCTAssertFalse(seamSafe[4] || seamSafe[5] || seamSafe[6])
+
+        // 2) Quantifier "all of" in object position ("get [all of] them fixed") must be vetoed.
+        let objWords = ["then", "just", "get", "all", "of", "them", "fixed", "as", "well."]
+        var objDel = [Bool](repeating: false, count: objWords.count)
+        objDel[3] = true; objDel[4] = true // "all of"
+        let objSafe = DisfluencyCleaner.safeDeletionMask(words: objWords, deleted: objDel, rawDeleted: objDel)
+        XCTAssertFalse(objSafe[3] || objSafe[4])
+
+        // 3) Mid-sentence multi-word negation ("i don't") must be vetoed outside atomic sentence drops.
+        let negWords = ["actually", "I", "don't", "think", "that", "works."]
+        var negDel = [Bool](repeating: false, count: negWords.count)
+        negDel[1] = true; negDel[2] = true // "I don't"
+        let negSafe = DisfluencyCleaner.safeDeletionMask(words: negWords, deleted: negDel, rawDeleted: negDel)
+        XCTAssertFalse(negSafe[1] || negSafe[2])
+
+        // 4) Stuttered negation repeat ("I don't I don't think") and atomic whole-sentence drops stay allowed.
+        let stutterWords = ["I", "don't", "I", "don't", "think", "so."]
+        var stutterDel = [Bool](repeating: false, count: stutterWords.count)
+        stutterDel[0] = true; stutterDel[1] = true
+        let stutterSafe = DisfluencyCleaner.safeDeletionMask(words: stutterWords, deleted: stutterDel, rawDeleted: stutterDel)
+        XCTAssertTrue(stutterSafe[0] && stutterSafe[1])
+
+        let atomicSafe = DisfluencyCleaner.safeDeletionMask(
+            words: negWords, deleted: negDel, rawDeleted: negDel, atomicDropped: [1, 2])
+        XCTAssertTrue(atomicSafe[1] && atomicSafe[2])
+
+        // 5) Pure filler spans ("um like") remain droppable.
+        let fillerWords = ["we", "um", "like", "shipped", "it."]
+        var fillerDel = [Bool](repeating: false, count: fillerWords.count)
+        fillerDel[1] = true; fillerDel[2] = true
+        let fillerSafe = DisfluencyCleaner.safeDeletionMask(words: fillerWords, deleted: fillerDel, rawDeleted: fillerDel)
+        XCTAssertTrue(fillerSafe[1] && fillerSafe[2])
+    }
 }

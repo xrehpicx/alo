@@ -316,4 +316,17 @@ final class DictationCraftTests: XCTestCase {
         let clean = "Run all of the unit tests again."
         XCTAssertEqual(DictationRewriter.guarded(response: clean, for: said, literal: true).text, clean)
     }
+
+    func testFusedAllCapsAcronymMayBeSeparatedWithSlash() {
+        XCTAssertNil(LiteralCodeGuard.violation(
+            input: "Throw it at Opus because it's all UIUX related.",
+            output: "Throw it at Opus because it's all UI/UX related."))
+        XCTAssertNil(LiteralCodeGuard.violation(
+            input: "Fix the CICD workflow.",
+            output: "Fix the CI/CD workflow."))
+        // Real paths, flags, and renamed identifiers remain strictly protected.
+        XCTAssertEqual(
+            LiteralCodeGuard.violation(input: "Move src/a.swift to lib/b.swift", output: "Move lib/b.swift to src/a.swift."),
+            "literal_token")
+    }
 }

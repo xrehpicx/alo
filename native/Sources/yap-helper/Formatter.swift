@@ -58,6 +58,7 @@ enum Formatter {
         text = canonicalBrands(text)
         text = canonicalNames(text)
         text = indefiniteArticles(text)
+        text = fusedAcronyms(text)
         text = consistentAcronyms(text)
         text = spokenNumbers(text)
         text = spokenHashNumbers(text)
@@ -2160,6 +2161,23 @@ enum Formatter {
             guard Vocabulary.isEveryday(nextWord) else { continue }
             let replacement = text[anRange] == "An" ? "A" : "a"
             text.replaceSubrange(anRange, with: replacement)
+        }
+        return text
+    }
+
+    /// Separates fused all-caps tech acronym pairs emitted by ASR without a slash (e.g. `UIUX` -> `UI/UX`).
+    private static let fusedAcronymPairs: [(NSRegularExpression, String)] = [
+        (regex(#"\bUIUX\b"#, caseSensitive: true), "UI/UX"),
+        (regex(#"\bCICD\b"#, caseSensitive: true), "CI/CD"),
+    ]
+
+    static func fusedAcronyms(_ input: String) -> String {
+        guard input.range(of: "UIUX", options: .literal) != nil
+            || input.range(of: "CICD", options: .literal) != nil
+        else { return input }
+        var text = input
+        for (pattern, replacement) in fusedAcronymPairs {
+            text = pattern.stringByReplacingMatches(in: text, range: text.fullRange, withTemplate: replacement)
         }
         return text
     }

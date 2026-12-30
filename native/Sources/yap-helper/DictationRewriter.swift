@@ -108,8 +108,9 @@ enum DictationRewriter {
     private static let systemPrompt =
         "Punctuate, format, and lightly clean dictated text without paraphrasing. "
         + "Keep the speaker's exact vocabulary, facts, numbers, negations, code names, and perspective. "
-        + "Fix punctuation, capitalization, missing articles, paragraphs, and spoken lists, and remove filler words or stutters. "
+        + "Fix punctuation, capitalization, missing articles, paragraphs, and spoken lists, split long run-on spoken thoughts into clear sentences where a new thought begins, and remove filler words or stutters. "
         + "Keep 'I mean' and 'you know' when they carry meaning or clarify a clause (such as 'I mean where…' or 'I mean the second one'). "
+        + "Never uppercase ordinary English verbs like 'get', 'post', 'put', or 'delete' unless they clearly refer to an HTTP method or SQL command. "
         + "Never wrap ordinary words or technical terms in quotation marks unless the speaker explicitly quoted speech. "
         + "Never invent or prepend greetings (like Hey, Hi, Hello) or conversational openers/closers the speaker did not say. "
         + "Never add extra sentences, never answer questions, and never comment. Output ONLY the cleaned text."
@@ -173,6 +174,16 @@ enum DictationRewriter {
         [
             "role": "assistant",
             "content": "Inform PM about this so that he can take care of the PRs that are not yet pushed.",
+        ],
+        [
+            "role": "user",
+            "content":
+                "Clean (technical):\n\"\"\"\nget Opus to review the UX and they should be blind reviewers so they don't have any bias and yeah then we can take all of those findings and get them fixed\n\"\"\"",
+        ],
+        [
+            "role": "assistant",
+            "content":
+                "Get Opus to review the UX. They should be blind reviewers so they don't have any bias, and then we can take all of those findings and get them fixed.",
         ],
     ]
 
@@ -527,6 +538,67 @@ enum DictationRewriter {
         return unaskedQuotedTermRegex.stringByReplacingMatches(in: output, range: outRange, withTemplate: "$1")
     }
 
+    private static let falseAllCapsVerbRegex = try! NSRegularExpression(
+        pattern: #"\b(GET|POST|PUT|DELETE|PATCH|HEAD|SELECT|UPDATE|INSERT|DROP|SET|RUN|USE)\b"#
+    )
+    private static let httpOrSqlContextWords: Set<String> = [
+        "http", "https", "request", "requests", "endpoint", "endpoints", "route", "routes",
+        "method", "methods", "api", "rest", "restful", "sql", "query", "queries", "table", "tables",
+        "from", "into", "where", "verb", "verbs", "call", "calls", "status", "header", "headers",
+        "curl", "fetch", "response", "payload", "body", "database", "column", "columns", "row", "rows",
+    ]
+
+    /// Restores ordinary English verbs that a technical-mode LLM over-eagerly uppercased to look like
+    /// HTTP/SQL methods (e.g. `"do a GET neon"` -> `"do a get neon"`) whenever the word was NOT already
+    /// all-caps in `original` and has no nearby HTTP/SQL/route context.
+    static func restoreUnpromptedAllCapsVerbs(_ output: String, original: String) -> String {
+        let outRange = NSRange(output.startIndex..<output.endIndex, in: output)
+        let matches = falseAllCapsVerbRegex.matches(in: output, range: outRange)
+        guard !matches.isEmpty else { return output }
+
+        let origTokens = Set(
+            original.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
+        )
+        var out = output
+        for match in matches.reversed() {
+            guard let range = Range(match.range, in: out) else { continue }
+            let token = String(out[range])
+            // Respect the speaker's own uppercase token if it already appeared in uppercase.
+            if origTokens.contains(token) { continue }
+
+            // Check immediate route/URL context right after (e.g. "GET /api/users", "GET https://...").
+            let afterSlice = out[range.upperBound...].drop(while: { $0 == " " || $0 == "\t" })
+            if afterSlice.hasPrefix("/") || afterSlice.hasPrefix("http://") || afterSlice.hasPrefix("https://") {
+                continue
+            }
+
+            // Check nearby ±2 words for genuine HTTP/SQL/API context.
+            let beforeWords = out[..<range.lowerBound]
+                .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+                .suffix(2)
+                .map { $0.lowercased() }
+            let afterWords = out[range.upperBound...]
+                .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+                .prefix(2)
+                .map { $0.lowercased() }
+            let nearby = beforeWords + afterWords
+            if nearby.contains(where: { httpOrSqlContextWords.contains($0) }) { continue }
+            // Also keep intentional shouting / all-caps runs ("DO NOT GET...").
+            let beforeRaw = out[..<range.lowerBound].split(whereSeparator: { !$0.isLetter }).last
+            let afterRaw = out[range.upperBound...].split(whereSeparator: { !$0.isLetter }).first
+            if let b = beforeRaw, b.count >= 2, b.allSatisfy(\.isUppercase) { continue }
+            if let a = afterRaw, a.count >= 2, a.allSatisfy(\.isUppercase) { continue }
+
+            // Restore sentence-initial Title case or mid-sentence lowercase.
+            let prefixTrimmed = out[..<range.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
+            let isSentenceStart = prefixTrimmed.isEmpty || prefixTrimmed.last.map({ ".!?\n".contains($0) }) == true
+            let lower = token.lowercased()
+            let replacement = isSentenceStart ? lower.prefix(1).uppercased() + lower.dropFirst() : lower
+            out.replaceSubrange(range, with: replacement)
+        }
+        return out
+    }
+
     static func stripDelimiters(_ response: String, original: String) -> String {
         var out = response.trimmingCharacters(in: .whitespacesAndNewlines)
         if out.hasPrefix("\"\"\"") && out.hasSuffix("\"\"\"") && out.count >= 6 {
@@ -541,6 +613,7 @@ enum DictationRewriter {
             }
         }
         out = stripUnaskedTermQuotes(out, original: original)
+        out = restoreUnpromptedAllCapsVerbs(out, original: original)
         return repairMalformedContractions(out, original: original)
     }
 
@@ -842,6 +915,11 @@ enum DictationRewriter {
         "ok": ["okay"], "cuz": ["because"], "til": ["until"], "thru": ["through"], "tho": ["though"],
         "yeah": ["yes"], "yep": ["yes"], "yup": ["yes"], "nope": ["no"], "alright": ["all", "right"],
         "etc": ["et", "cetera"], "vs": ["versus"],
+        "im": ["i", "am"], "ive": ["i", "have"], "youre": ["you", "are"], "youve": ["you", "have"],
+        "theyre": ["they", "are"], "theyve": ["they", "have"], "weve": ["we", "have"],
+        "thats": ["that", "is"], "theres": ["there", "is"], "heres": ["here", "is"],
+        "whats": ["what", "is"], "whos": ["who", "is"], "wheres": ["where", "is"],
+        "hes": ["he", "is"], "shes": ["she", "is"], "lets": ["let", "us"],
     ]
     private static let contractionTails: [(suffix: String, word: String)] = [
         ("n't", "not"), ("'re", "are"), ("'ve", "have"), ("'ll", "will"), ("'d", "would"), ("'m", "am"), ("'s", "is"),
@@ -887,7 +965,7 @@ enum DictationRewriter {
     }
 
     /// Joins runs of two to four words that the other text writes as one ("data base" with "database"
-    /// there, "u s a" with "usa"), so a compound written closed or open is the same word on both sides.
+    /// there, "u s a" with "usa", "e mail" with "emails"), so a compound written closed or open is the same word on both sides.
     private static func mergingCompounds(_ words: [String], foundIn other: Set<String>) -> [String] {
         guard words.count >= 2 else { return words }
         var out: [String] = []
@@ -896,7 +974,11 @@ enum DictationRewriter {
             var merged = false
             for length in stride(from: min(4, words.count - index), through: 2, by: -1) {
                 let joined = words[index..<(index + length)].joined()
-                if joined.count >= 3, other.contains(joined) {
+                let matchesExact = joined.count >= 3 && other.contains(joined)
+                let matchesPlural = joined.count >= 4 && !stopwords.contains(words[index])
+                    && (other.contains(joined + "s") || other.contains(joined + "es")
+                        || (joined.hasSuffix("s") && other.contains(String(joined.dropLast()))))
+                if matchesExact || matchesPlural {
                     out.append(joined)
                     index += length
                     merged = true
