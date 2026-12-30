@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.118 · Dec 31, 2026
+
+- **Optional TinyASR engine (75 languages):** Added Telegram's Apache-2.0 INT4 CPU speech engine under Settings → Speed & Accuracy → More models (`~35 MB` on-demand language packs for Hindi/Hinglish, Indic, CJK, Arabic, and 75 languages, plus `tinylid` auto-detect and CLI `--model tinyasr --lang`).
+
 ## 0.1.117 · Dec 30, 2026
 
 - **Smoother chat send & receive:** Eliminates 20–30 FPS hitches in alo chats with single-hop thread snapshots, leading+trailing refresh coalescing, cached rich-text formatting, and lighter bubble and composer updates across macOS and the iOS shared core.
