@@ -210,6 +210,16 @@ public enum YapChangelog {
     public static let entries: [YapChangelogEntry] = [
         YapChangelogEntry(
             version: "0.1.88",
+            build: 50,
+            date: "2026-12-30",
+            headline: "Silky-smooth chat send and receive, plus cleaner dictation guards.",
+            highlights: [
+                YapChangelogHighlight("Smoother Chat Rendering", "Eliminated frame drops when sending and receiving messages in alo with batched single-hop thread refreshes, coalesced updates, cached rich-text formatting, and lighter bubble and composer updates.", category: .app),
+                YapChangelogHighlight("Cleaner Dictation Guards", "Hardened disfluency trimming and protected-token rewrite checks in alo dictation so technical terms, acronyms, and natural phrasing stay intact.", category: .dictation)
+            ]
+        ),
+        YapChangelogEntry(
+            version: "0.1.88",
             build: 49,
             date: "2026-12-29",
             headline: "Consistent alo server wording across Linux Compute Server setup and Privacy Lock settings.",
