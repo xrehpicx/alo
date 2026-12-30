@@ -5869,7 +5869,7 @@ final class YapAppModel: ObservableObject {
     /// On here, on by what is saved, or no telling. For what comes from outside Yap, which may
     /// arrive before a lock that was saved elsewhere is taken over here.
     var isPrivacyLockOnOrUnknown: Bool {
-        settings.privacyLockEnabled || store.loadPrivacyLockEnabled() || store.isPrivacyLockOnOrUnknown
+        settings.privacyLockEnabled || store.isPrivacyLockOnOrUnknown
     }
 
     /// The one way Privacy Lock is switched. Turning it on takes effect at once: a summary

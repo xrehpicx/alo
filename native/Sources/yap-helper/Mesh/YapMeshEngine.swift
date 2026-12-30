@@ -1152,6 +1152,34 @@ public final class YapMeshEngine: @unchecked Sendable {
         }
     }
 
+    /// Batched thread read so the screen refreshes in a single engine queue hop instead of four.
+    public struct ThreadSnapshot: Sendable {
+        public let messages: [YapMeshMessage]
+        public let devices: [YapMeshDevice]
+        public let draft: String?
+        public let allowsScreenshots: Bool
+        public let iAllowScreenshots: Bool
+    }
+
+    /// Reads messages, peer devices, screenshot policy, and optional draft in one engine turn.
+    public func threadSnapshot(in address: YapMeshAddress, limit: Int = 60, includeDraft: Bool = false) async throws -> ThreadSnapshot {
+        try await perform { session in
+            try session.mailroom.expire()
+            let chat = Self.chat(session, address)
+            let messages = try session.store.messages(chat, me: session.mailroom.keys.card.identityKey, limit: limit)
+            let devices = try address.card.map { try session.store.deviceList(of: $0.identityKey) } ?? []
+            let draft = includeDraft ? try session.mailroom.draft(chat) : nil
+            let shots = try session.store.screenshots(chat)
+            return ThreadSnapshot(
+                messages: messages,
+                devices: devices,
+                draft: draft,
+                allowsScreenshots: shots.allowed,
+                iAllowScreenshots: shots.mine
+            )
+        }
+    }
+
     /// The last ones, the oldest first.
     public func messages(in address: YapMeshAddress, limit: Int = 60) async throws -> [YapMeshMessage] {
         try await perform { session in

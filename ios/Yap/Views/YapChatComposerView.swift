@@ -172,7 +172,12 @@ struct YapChatComposerView: View {
     private func send() {
         // Privacy Lock as it is saved: what the chat was last handed is not sent under it either, and the field is empty.
         guard !thread.isLockedNow else { return (text, told) = ("", nil) }
-        settle()
+        settling?.cancel()
+        settling = nil
+        if thread.draft != text {
+            told = text
+            thread.draft = text
+        }
         if canSend { YapHaptics.light() }
         thread.sendText()
         // Out of the field at once, as it is out of the chat's.

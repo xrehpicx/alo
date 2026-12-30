@@ -512,8 +512,11 @@ extension YapMeshMailroom {
     func keepDraft(_ text: String, in conversation: Data) throws {
         try change {
             let known = try store.value(conversation, .draft)
-            try store.save(Data(text.prefix(YapMeshText.limit).utf8), conversation, .draft, time: known?.time ?? 0, op: known?.op ?? YapMeshPrivate.nothing)
-            hasWiped = true
+            let next = Data(text.prefix(YapMeshText.limit).utf8)
+            guard known?.value != next else { return }
+            try store.save(next, conversation, .draft, time: known?.time ?? 0, op: known?.op ?? YapMeshPrivate.nothing)
+            // Only truncate the WAL when clearing a previously saved non-empty draft.
+            if next.isEmpty, known?.value.isEmpty == false { hasWiped = true }
             guard !isLocked() else { throw YapMesh.Failure.locked }
         }
     }

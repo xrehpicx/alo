@@ -37,6 +37,12 @@ final class MeshDesk: YapMeshChats, @unchecked Sendable {
         func set(_ ask: @escaping @Sendable () -> Bool) { lock.withLock { self.ask = ask } }
     }
 
+    /// Narrow badge publisher so the window's top `TabSwitcher` does not re-render on every chat revision/typing event.
+    final class UnreadBadge: ObservableObject {
+        @Published var count: Int = 0
+    }
+
+    let unreadBadge = UnreadBadge()
     let gate: PeoplePrivacyGate
     let yapper: YapperModel
     /// A chat like the others, that never leaves this Mac.
@@ -119,14 +125,55 @@ final class MeshDesk: YapMeshChats, @unchecked Sendable {
         NotificationCenter.default.publisher(for: YapGlobalSearchIndex.didRemoveVisuals).compactMap { $0.object as? Set<String> }
             .receive(on: DispatchQueue.main)
             .sink { [weak self] gone in self?.makima.forget { $0.kind == .visual && gone.contains($0.item) } }.store(in: &observations)
+        $unreadChats.removeDuplicates().sink { [weak self] count in
+            guard let self, self.unreadBadge.count != count else { return }
+            self.unreadBadge.count = count
+        }.store(in: &observations)
         if isNearbyOn { wake() }
     }
 
+    private struct GhostFileStamp: Equatable {
+        var dev: dev_t
+        var ino: ino_t
+        var size: off_t
+        var mtimeSec: Int
+        var mtimeNsec: Int
+    }
+
+    private static let ghostCacheLock = NSLock()
+    private nonisolated(unsafe) static var ghostCache: [String: (stamp: GhostFileStamp, state: GhostState)] = [:]
+
     /// Nil when something is saved and cannot be read.
     static func savedGhostMode(_ file: URL, now: Date = Date()) -> Bool? {
-        do { return try JSONDecoder().decode(GhostState.self, from: Data(contentsOf: file)).isOn(at: now) } catch CocoaError.fileReadNoSuchFile {
+        var st = stat()
+        if stat(file.path, &st) != 0 {
+            if errno == ENOENT {
+                ghostCacheLock.withLock { ghostCache.removeValue(forKey: file.path) }
+                return false
+            }
+            return nil
+        }
+        let stamp = GhostFileStamp(
+            dev: st.st_dev,
+            ino: st.st_ino,
+            size: st.st_size,
+            mtimeSec: st.st_mtimespec.tv_sec,
+            mtimeNsec: st.st_mtimespec.tv_nsec
+        )
+        if let cached = ghostCacheLock.withLock({ ghostCache[file.path] }), cached.stamp == stamp {
+            return cached.state.isOn(at: now)
+        }
+        do {
+            let decoded = try JSONDecoder().decode(GhostState.self, from: Data(contentsOf: file))
+            ghostCacheLock.withLock { ghostCache[file.path] = (stamp, decoded) }
+            return decoded.isOn(at: now)
+        } catch CocoaError.fileReadNoSuchFile {
+            ghostCacheLock.withLock { ghostCache.removeValue(forKey: file.path) }
             return false
-        } catch { return nil }
+        } catch {
+            ghostCacheLock.withLock { ghostCache.removeValue(forKey: file.path) }
+            return nil
+        }
     }
 
     // MARK: What it is held to

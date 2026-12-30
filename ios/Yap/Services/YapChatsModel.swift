@@ -41,6 +41,20 @@ final class YapChatsModel: YapMeshChats, @unchecked Sendable {
     /// A file of a chat, opened to be looked at. Removed when that is over.
     let opened = YapChatOpenedFiles()
 
+    /// Narrow badge publisher so `YapRootTabs` does not re-render on every chat revision/typing event.
+    @MainActor
+    final class UnreadBadge: ObservableObject {
+        @Published var count: Int = 0
+    }
+
+    let unreadBadge = UnreadBadge()
+    private let thumbnails: NSCache<NSData, UIImage> = {
+        let c = NSCache<NSData, UIImage>()
+        c.countLimit = 128
+        return c
+    }()
+    private var hasAskedNotificationPermission = false
+
     let voice: YapChatVoiceService
     let player: YapChatPlayer
     /// A chat like the others, that never leaves this iPhone.
@@ -118,6 +132,10 @@ final class YapChatsModel: YapMeshChats, @unchecked Sendable {
             .store(in: &observations)
         // A dictation elsewhere takes the microphone, and what comes from the speaker goes into it.
         app.$isDictating.filter { $0 }.sink { [weak self] _ in self?.player.stop() }.store(in: &observations)
+        $unreadChats.removeDuplicates().sink { [weak self] count in
+            guard let self, self.unreadBadge.count != count else { return }
+            self.unreadBadge.count = count
+        }.store(in: &observations)
     }
 
     private static func makeTransport() -> YapMeshTransport {
@@ -196,6 +214,7 @@ final class YapChatsModel: YapMeshChats, @unchecked Sendable {
         voice.cancel()
         player.stop()
         media?.letGo()
+        thumbnails.removeAllObjects()
         opened.removeAll()
         preparing = nil
         kept = [:]
@@ -342,8 +361,22 @@ final class YapChatsModel: YapMeshChats, @unchecked Sendable {
         }
     }
 
-    /// The first message was sent: from now on somebody may answer.
-    func askToNotify() { Task { await YapLocalNotifier.shared.requestPermission() } }
+    /// Decodes and caches attachment thumbnails so SwiftUI bubble renders never re-decode bytes on every pass.
+    func thumbnail(for attachment: YapMeshAttachment) -> UIImage? {
+        guard !isLocked, !attachment.thumbnail.isEmpty else { return nil }
+        let key = attachment.id as NSData
+        if let cached = thumbnails.object(forKey: key) { return cached }
+        guard let decoded = UIImage(data: attachment.thumbnail) else { return nil }
+        thumbnails.setObject(decoded, forKey: key)
+        return decoded
+    }
+
+    /// The first message was sent: from now on somebody may answer. Asked once per session.
+    func askToNotify() {
+        guard !hasAskedNotificationPermission else { return }
+        hasAskedNotificationPermission = true
+        Task { await YapLocalNotifier.shared.requestPermission() }
+    }
 
     /// The chats of an earlier Yapper ID.
     func eraseAll() {

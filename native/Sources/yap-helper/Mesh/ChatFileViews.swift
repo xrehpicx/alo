@@ -60,7 +60,7 @@ struct ChatFileCard: View {
         VStack(alignment: .leading, spacing: 7) {
             HStack(spacing: 8) {
                 Group {
-                    if let image = NSImage(data: attachment.thumbnail) { Image(nsImage: image).resizable().scaledToFill() } else {
+                    if let image = model.thumbnail(for: attachment) { Image(nsImage: image).resizable().scaledToFill() } else {
                         Image(systemName: YapMeshWords.fileSymbol(attachment)).font(.system(size: 15, weight: .medium)).frame(maxWidth: .infinity, maxHeight: .infinity)
                             .background(ink.opacity(0.1))
                     }

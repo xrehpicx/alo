@@ -119,7 +119,7 @@ struct YapChatFileCard: View {
         let ratio = attachment.width > 0 && attachment.height > 0 ? min(max(CGFloat(attachment.width) / CGFloat(attachment.height), 0.7), 2) : 16 / 9
         return ZStack {
             YapEditorialPalette.stage
-            if let image = UIImage(data: attachment.thumbnail) {
+            if let image = chats.thumbnail(for: attachment) {
                 Image(uiImage: image).resizable().scaledToFill().frame(width: width, height: width / ratio).clipped()
             }
             if isHere {

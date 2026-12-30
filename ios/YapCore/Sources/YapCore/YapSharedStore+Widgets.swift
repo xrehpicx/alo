@@ -58,7 +58,14 @@ public extension YapSharedStore {
     /// every button on a widget that copies asks again when it is pressed. Settings that are
     /// there and cannot be read count as on (`loadSettings`).
     func loadPrivacyLockEnabled() -> Bool {
-        loadSettings().privacyLockEnabled
+        // Fast path: `savedPrivacyLock()` re-reads the raw bytes and reuses the last decode
+        // when unchanged. `.neverSaved` and `.off` guarantee `loadSettings().privacyLockEnabled == false`.
+        switch savedPrivacyLock() {
+        case .neverSaved, .off:
+            return false
+        case .onOrUnknown:
+            return loadSettings().privacyLockEnabled
+        }
     }
 
     // MARK: - What Was Pressed On A Widget

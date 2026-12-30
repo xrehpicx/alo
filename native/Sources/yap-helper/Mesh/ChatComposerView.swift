@@ -142,7 +142,12 @@ struct ChatComposerView: View {
     private func sendText() {
         // The lock as it is now: what the chat was last handed is not sent under it either, and the field is empty.
         guard !thread.isLockedNow else { return (text, told) = ("", nil) }
-        settle()
+        settling?.cancel()
+        settling = nil
+        if thread.draft != text {
+            told = text
+            thread.draft = text
+        }
         thread.sendText()
         // Out of the field at once, as it is out of the chat's.
         (text, told) = (thread.draft, nil)

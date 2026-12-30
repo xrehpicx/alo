@@ -518,7 +518,7 @@ struct ChatPicture: View {
     var body: some View {
         ZStack {
             Color.primary.opacity(isWhole ? 0 : 0.05)
-            if let image = picture ?? NSImage(data: media.attachment.thumbnail) {
+            if let image = picture ?? model.thumbnail(for: media.attachment) {
                 Image(nsImage: image).resizable().aspectRatio(contentMode: isWhole ? .fit : .fill)
                     .blur(radius: picture == nil && media.standing != .here ? 5 : 0)
             }
@@ -575,7 +575,7 @@ struct YapMeshMessageText<Footer: View>: View {
     @Environment(\.colorScheme) private var scheme
 
     init(_ source: String, mine: Bool, isLocked: @escaping () -> Bool, copy: @escaping (String) -> Bool, @ViewBuilder footer: () -> Footer) {
-        rich = YapMeshRichText(source)
+        rich = YapMeshRichText.cached(source)
         self.mine = mine
         self.isLocked = isLocked
         self.copy = copy

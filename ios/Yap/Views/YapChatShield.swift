@@ -100,7 +100,7 @@ private struct YapSecureContainer<Content: View>: UIViewControllerRepresentable 
     let isOn: Bool
     let content: () -> Content
 
-    private struct Inherited: View {
+    struct Inherited: View {
         let content: Content
         let environment: EnvironmentValues
         /// All of it, with the models in it: a hosting controller by itself begins with none.
@@ -109,7 +109,7 @@ private struct YapSecureContainer<Content: View>: UIViewControllerRepresentable 
 
     final class Controller: UIViewController {
         let field = UITextField()
-        var host: UIHostingController<AnyView>?
+        var host: UIHostingController<Inherited>?
 
         /// Where iOS draws what must not be seen. Looked for by what it is for, whatever its class is called.
         var canvas: UIView { field.subviews.first ?? view }
@@ -124,7 +124,7 @@ private struct YapSecureContainer<Content: View>: UIViewControllerRepresentable 
             _ = field.layoutIfNeeded()
         }
 
-        func show(_ content: AnyView) {
+        func show(_ content: Inherited) {
             if let host {
                 host.rootView = content
                 return
@@ -164,7 +164,7 @@ private struct YapSecureContainer<Content: View>: UIViewControllerRepresentable 
 
     func updateUIViewController(_ controller: Controller, context: Context) {
         if controller.field.isSecureTextEntry != isOn { controller.field.isSecureTextEntry = isOn }
-        controller.show(AnyView(Inherited(content: content(), environment: context.environment)))
+        controller.show(Inherited(content: content(), environment: context.environment))
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiViewController: Controller, context: Context) -> CGSize? {

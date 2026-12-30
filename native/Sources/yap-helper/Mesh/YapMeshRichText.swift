@@ -36,6 +36,32 @@ public struct YapMeshRichText: Equatable, Sendable {
     public var links: [URL] { blocks.flatMap(\.runs).compactMap(\.link) }
     public var code: [String] { blocks.compactMap { if case .code = $0.kind { return $0.text } else { return nil } } }
 
+    private final class Box: NSObject {
+        let value: YapMeshRichText
+        init(_ value: YapMeshRichText) { self.value = value }
+    }
+
+    private nonisolated(unsafe) static let parseCache: NSCache<NSString, Box> = {
+        let cache = NSCache<NSString, Box>()
+        cache.countLimit = 256
+        return cache
+    }()
+
+    /// Returns a cached parsed value so repeated SwiftUI bubble/accessibility renders do not re-parse Markdown.
+    public static func cached(_ source: String) -> YapMeshRichText {
+        guard source.utf8.count <= 8_192 else { return YapMeshRichText(source) }
+        let key = source as NSString
+        if let hit = parseCache.object(forKey: key) { return hit.value }
+        let parsed = YapMeshRichText(source)
+        parseCache.setObject(Box(parsed), forKey: key)
+        return parsed
+    }
+
+    /// Clears in-memory parsed text cache (e.g. when Privacy Lock activates).
+    public static func clearCache() {
+        parseCache.removeAllObjects()
+    }
+
     public init(_ source: String) {
         isJumboEmoji = Self.isJumbo(source)
         let lines = source.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
@@ -125,7 +151,7 @@ public struct YapMeshRichText: Equatable, Sendable {
 
     /// Keep the entire line for thread search and accessibility. The row controls truncation.
     public static func plainSnippet(_ source: String) -> String {
-        Self(source).blocks.map(\.text).joined(separator: " ").split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        Self.cached(source).blocks.map(\.text).joined(separator: " ").split(whereSeparator: \.isWhitespace).joined(separator: " ")
     }
 
     private static func prefix(_ line: Substring, indent: Substring) -> (Kind, Substring)? {

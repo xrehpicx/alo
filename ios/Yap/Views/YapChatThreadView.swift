@@ -193,7 +193,7 @@ struct YapChatThreadView: View {
                 .onChange(of: thread.messages.last?.id) { old, _ in newest(after: old, scroller) }
                 .onChange(of: tail) { _, _ in tailChanged(scroller) }
                 .onChange(of: thread.makima?.isAnswering) { was, _ in
-                    guard was == true, hasLanded, let last = thread.makima?.messages.last, !last.isMine else { return }
+                    guard was == true, hasLanded, UIAccessibility.isVoiceOverRunning, let last = thread.makima?.messages.last, !last.isMine else { return }
                     AccessibilityNotification.Announcement(YapMeshWords.spoken(last, name: name)).post()
                 }
             }
@@ -468,7 +468,13 @@ struct YapChatThreadView: View {
             }
         }
         .modifier(YapChatEdgeBackdrop(edge: .bottom))
-        .background { GeometryReader { own in Color.clear.onChange(of: own.size.height, initial: true) { _, height in footHeight = height } } }
+        .background {
+            GeometryReader { own in
+                Color.clear.onChange(of: own.size.height.rounded(), initial: true) { _, height in
+                    if footHeight != height { footHeight = height }
+                }
+            }
+        }
         // Over the messages, and not between them and the field: for two seconds nothing is to make room.
         .overlay(alignment: .top) {
             ZStack {
@@ -521,7 +527,11 @@ struct YapChatThreadView: View {
         if isUp, bySomebody, !place.isNearEnd { return isAtEnd = false }
         // What came while the page was moved is counted until it rests.
         if !place.isMoving, cameMeanwhile > 0 { cameMeanwhile = 0 }
-        if place.below > 1, !bySomebody { settle(scroller) }
+        // Never cancel/restart settling on every scroll frame while our own smooth scroll is gliding.
+        if place.below > 1, !bySomebody, !place.isMoving, !place.isRunning,
+           Date().timeIntervalSince(place.sent) > 0.35, place.settling == nil {
+            settle(scroller)
+        }
     }
 
     private func rested(_ scroller: ScrollViewProxy) {
@@ -551,8 +561,9 @@ struct YapChatThreadView: View {
             guard hasLanded else { return }
             shownTail = tail
             guard isAtEnd, !place.isMoving else { return }
-            withAnimation(reduceMotion ? nil : .smooth(duration: 0.25)) { goToEnd(scroller) }
-            settle(scroller)
+            place.settling?.cancel()
+            place.settling = nil
+            withAnimation(reduceMotion ? nil : .smooth(duration: 0.22)) { goToEnd(scroller) }
         }
     }
 
@@ -564,7 +575,9 @@ struct YapChatThreadView: View {
             (place.isMoving, place.sent) = (false, Date())
         } else if !isAtEnd || place.isMoving { cameMeanwhile += thread.messages[(index + 1)...].filter { !$0.isMine }.count }
         // One that is still being written is read out when it is done.
-        if !last.isMine, thread.makima == nil { AccessibilityNotification.Announcement(YapMeshWords.spoken(last, name: author(last))).post() }
+        if !last.isMine, thread.makima == nil, UIAccessibility.isVoiceOverRunning {
+            AccessibilityNotification.Announcement(YapMeshWords.spoken(last, name: author(last))).post()
+        }
     }
 
     private func toEnd(_ scroller: ScrollViewProxy) {
@@ -577,9 +590,10 @@ struct YapChatThreadView: View {
     private func settle(_ scroller: ScrollViewProxy) {
         place.settling?.cancel()
         place.settling = Task {
-            try? await Task.sleep(for: .milliseconds(120))
-            guard !Task.isCancelled, hasLanded, isAtEnd, !place.isMoving else { return }
-            withAnimation(reduceMotion ? nil : .smooth(duration: 0.25)) { goToEnd(scroller) }
+            defer { place.settling = nil }
+            try? await Task.sleep(for: .milliseconds(160))
+            guard !Task.isCancelled, hasLanded, isAtEnd, !place.isMoving, !place.isRunning, !place.isNearEnd else { return }
+            withAnimation(reduceMotion ? nil : .smooth(duration: 0.22)) { goToEnd(scroller) }
         }
     }
 
@@ -749,12 +763,16 @@ private struct YapChatHeldAtEnd18: ViewModifier {
         let top: CGFloat, below: CGFloat
     }
 
+    private struct SizePair: Equatable {
+        let page: CGFloat, foot: CGFloat
+    }
+
     func body(content: Content) -> some View {
         content
             // Only until it is open: kept, it takes a jump to the top back to the end.
             .defaultScrollAnchor(hasLanded ? nil : .bottom, for: .initialOffset)
             .defaultScrollAnchor(isAtEnd && !isMoving && !isComing ? .bottom : nil, for: .sizeChanges)
-            .onChange(of: [page, foot]) { _, _ in resized() }
+            .onChange(of: SizePair(page: page, foot: foot)) { _, _ in resized() }
             .onScrollPhaseChange { _, phase in
                 let isMoving = phase == .interacting || phase == .decelerating
                 (place.isMoving, place.isRunning) = (isMoving, phase == .animating)

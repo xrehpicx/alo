@@ -200,7 +200,23 @@ public enum YapMeshWords {
             ? String(format: "%d:%02d:%02d", whole / 3_600, whole / 60 % 60, whole % 60) : String(format: "%d:%02d", whole / 60, whole % 60)
     }
 
-    public static func time(_ date: Date) -> String { date.formatted(date: .omitted, time: .shortened) }
+    private static let timeLock = NSLock()
+    private static let shortTimeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateStyle = .none
+        f.timeStyle = .short
+        return f
+    }()
+
+    public static func time(_ date: Date) -> String {
+        timeLock.withLock {
+            if shortTimeFormatter.locale != .autoupdatingCurrent || shortTimeFormatter.timeZone != .autoupdatingCurrent {
+                shortTimeFormatter.locale = .autoupdatingCurrent
+                shortTimeFormatter.timeZone = .autoupdatingCurrent
+            }
+            return shortTimeFormatter.string(from: date)
+        }
+    }
 
     /// "Tue 3:42 PM", and with the day for one longer ago than a week.
     public static func moment(_ date: Date, now: Date = Date()) -> String {

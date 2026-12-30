@@ -320,7 +320,11 @@ struct ChatThreadView: View {
         if isUp, bySomebody, !place.isNearEnd { return isAtEnd = false }
         // What came while the page was moved is counted until it rests.
         if !place.isMoving, newWhileAway > 0 { newWhileAway = 0 }
-        if place.below > 1, !bySomebody { settle(scroller) }
+        // Never cancel/restart settling on every scroll frame while our own smooth scroll is gliding.
+        if place.below > 1, !bySomebody, !place.isMoving,
+           Date().timeIntervalSince(place.sent) > 0.35, place.settling == nil {
+            settle(scroller)
+        }
     }
 
     private func rested(_ scroller: ScrollViewProxy) {
@@ -350,8 +354,9 @@ struct ChatThreadView: View {
             guard hasLanded, !desk.isLockedNow else { return }
             shownTail = tail
             guard isAtEnd, !place.isMoving else { return }
-            withAnimation(reduceMotion ? nil : .smooth(duration: 0.25)) { goToEnd(scroller) }
-            settle(scroller)
+            place.settling?.cancel()
+            place.settling = nil
+            withAnimation(reduceMotion ? nil : .smooth(duration: 0.22)) { goToEnd(scroller) }
         }
     }
 
@@ -375,9 +380,10 @@ struct ChatThreadView: View {
     private func settle(_ scroller: ScrollViewProxy) {
         place.settling?.cancel()
         place.settling = Task {
-            try? await Task.sleep(for: .milliseconds(120))
-            guard !Task.isCancelled, hasLanded, isAtEnd, !place.isMoving, !desk.isLockedNow else { return }
-            withAnimation(reduceMotion ? nil : .smooth(duration: 0.25)) { goToEnd(scroller) }
+            defer { place.settling = nil }
+            try? await Task.sleep(for: .milliseconds(160))
+            guard !Task.isCancelled, hasLanded, isAtEnd, !place.isMoving, !desk.isLockedNow, !place.isNearEnd else { return }
+            withAnimation(reduceMotion ? nil : .smooth(duration: 0.22)) { goToEnd(scroller) }
         }
     }
 

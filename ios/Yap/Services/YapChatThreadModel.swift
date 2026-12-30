@@ -81,7 +81,7 @@ final class YapChatThreadModel: YapMeshThread, @unchecked Sendable {
 
     private func noteWaiting(_ messages: [YapMeshMessage]) {
         guard let waiting = Self.waiting(messages) else {
-            showsWaitingNote = false
+            if showsWaitingNote { showsWaitingNote = false }
             return
         }
         guard !showsWaitingNote, !UserDefaults.standard.bool(forKey: Self.notedKey) else { return }

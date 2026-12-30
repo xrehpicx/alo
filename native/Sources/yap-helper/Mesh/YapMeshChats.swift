@@ -28,6 +28,7 @@ open class YapMeshChats: ObservableObject, @unchecked Sendable {
     private(set) var turn = 0
     private var isReloading = false
     private var isStale = false
+    private var isChangePending = false
     private let threads = NSHashTable<YapMeshThread>.weakObjects()
 
     public init(engine: YapMeshEngine) {
@@ -58,11 +59,13 @@ open class YapMeshChats: ObservableObject, @unchecked Sendable {
     /// What goes besides what is in here: a recording, a photo that is being looked at.
     open func letGo() {
         turn += 1
-        conversations = []
-        status = YapMeshStatus()
-        hasLoaded = false
-        unreadChats = 0
-        problem = nil
+        isChangePending = false
+        YapMeshRichText.clearCache()
+        if !conversations.isEmpty { conversations = [] }
+        if status != YapMeshStatus() { status = YapMeshStatus() }
+        if hasLoaded { hasLoaded = false }
+        if unreadChats != 0 { unreadChats = 0 }
+        if problem != nil { problem = nil }
         threads.allObjects.forEach { $0.letGo() }
         notices?.lock()
     }
@@ -71,9 +74,17 @@ open class YapMeshChats: ObservableObject, @unchecked Sendable {
 
     private func changed() {
         guard !isLocked else { return }
-        revision += 1
-        reload()
-        threads.allObjects.forEach { $0.reload() }
+        guard !isChangePending else { return }
+        isChangePending = true
+        let turn = turn
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.016) { [weak self] in
+            guard let self, self.isChangePending else { return }
+            self.isChangePending = false
+            guard !self.isLocked, self.turn == turn else { return }
+            self.revision += 1
+            self.reload()
+            self.threads.allObjects.forEach { $0.reload() }
+        }
     }
 
     private func take(_ status: YapMeshStatus) { if !isLocked, status != self.status { self.status = status } }
@@ -94,8 +105,9 @@ open class YapMeshChats: ObservableObject, @unchecked Sendable {
             self.isReloading = false
             if self.turn == turn, !self.isLocked, let read {
                 if self.conversations != read { self.conversations = read }
-                self.unreadChats = read.filter { $0.unreadCount > 0 && !$0.isMuted }.count
-                self.hasLoaded = true
+                let nextUnread = read.filter { $0.unreadCount > 0 && !$0.isMuted }.count
+                if self.unreadChats != nextUnread { self.unreadChats = nextUnread }
+                if !self.hasLoaded { self.hasLoaded = true }
             }
             if self.isStale {
                 self.isStale = false
@@ -256,20 +268,16 @@ open class YapMeshThread: ObservableObject, @unchecked Sendable {
         isReloading = true
         let turn = turn, limit = limit, engine = chats.engine, address = address, needsDraft = !hasDraft
         Task { @MainActor [weak self] in
-            let read = try? await engine.messages(in: address, limit: limit)
-            var devices: [YapMeshDevice]?
-            if let card = address.card { devices = try? await engine.devices(of: card) }
-            let draft = needsDraft ? try? await engine.draft(for: address) : nil
-            let shots = try? await engine.allowsScreenshots(in: address)
+            let snap = try? await engine.threadSnapshot(in: address, limit: limit, includeDraft: needsDraft)
             guard let self else { return }
             self.isReloading = false
-            if self.turn == turn, self.chats?.isLocked == false, let read {
-                if self.allowsScreenshots != shots?.allowed ?? false { self.allowsScreenshots = shots?.allowed ?? false }
-                if self.iAllowScreenshots != shots?.mine ?? false { self.iAllowScreenshots = shots?.mine ?? false }
+            if self.turn == turn, self.chats?.isLocked == false, let snap {
+                if self.allowsScreenshots != snap.allowsScreenshots { self.allowsScreenshots = snap.allowsScreenshots }
+                if self.iAllowScreenshots != snap.iAllowScreenshots { self.iAllowScreenshots = snap.iAllowScreenshots }
                 if case .group(let id) = address, let group = self.chats?.conversations.first(where: { $0.id == id })?.group, group != self.group {
                     self.group = group
                 }
-                self.show(read, devices ?? [], draft)
+                self.show(snap.messages, snap.devices, snap.draft)
             }
             if self.isStale {
                 self.isStale = false
@@ -295,7 +303,7 @@ open class YapMeshThread: ObservableObject, @unchecked Sendable {
         // Answering something that is gone by now.
         if let id = answering?.id, let one = read.first(where: { $0.id == id }), case .removed = one.body { answering = nil }
         if let id = editing?.id, let one = read.first(where: { $0.id == id }), case .removed = one.body { stopEditing() }
-        hasLoaded = true
+        if !hasLoaded { hasLoaded = true }
         markRead()
     }
 
@@ -344,7 +352,7 @@ open class YapMeshThread: ObservableObject, @unchecked Sendable {
     private func draftChanged() {
         guard !isFilling, let chats, !chats.isLocked else { return }
         hasDraft = true
-        problem = nil
+        if problem != nil { problem = nil }
         tell(canSend ? .typing : .nothing)
         guard editing == nil else { return }
         saving?.cancel()
@@ -366,16 +374,19 @@ open class YapMeshThread: ObservableObject, @unchecked Sendable {
     public func send() {
         guard canSend, let chats, !chats.isLocked else { return }
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines), answered = answering, changed = editing, address = address, turn = turn
+        let nextDraft = editing == nil ? "" : beforeEditing
+        let shouldClearSavedDraft = hasDraft
         saving?.cancel()
+        saving = nil
         isFilling = true
-        draft = editing == nil ? "" : beforeEditing
+        draft = nextDraft
         isFilling = false
-        answering = nil
-        editing = nil
+        if answering != nil { answering = nil }
+        if editing != nil { editing = nil }
         beforeEditing = ""
-        problem = nil
-        keepDraft(isDone: false)
+        if problem != nil { problem = nil }
         if let makima {
+            if shouldClearSavedDraft { makima.keep(draft: nextDraft) }
             _ = makima.ask(text, answering: answered?.id)
             return
         }
@@ -387,6 +398,8 @@ open class YapMeshThread: ObservableObject, @unchecked Sendable {
                     if case .text(text) = changed.body { return }
                     try await engine.edit(changed.id, text)
                 } else { try await engine.send(text, to: address, replyTo: answered?.id) }
+                // Clear the persisted draft after sending so send never queues behind a draft write.
+                if shouldClearSavedDraft { try? await engine.keepDraft(nextDraft, for: address, isDone: false) }
             } catch {
                 guard let self, self.turn == turn, self.chats?.isLocked == false else { return }
                 if self.draft.isEmpty {

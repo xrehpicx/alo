@@ -3768,7 +3768,7 @@ private struct TopBar: View {
             // Option 4: Single continuous frosted rail (`Home · Vibes · History · Settings · Ambient [switch]`)
             // with matched-geometry sliding thumb across all five destinations.
             TabSwitcher(
-                desk: store.mesh,
+                chatsBadge: store.mesh.unreadBadge,
                 selection: $tabSelection.selectedTab,
                 ambientEnabled: Binding(
                     get: { store.config.ambientEnabled },
@@ -4030,7 +4030,7 @@ private struct StatusLabel: View {
 }
 
 private struct TabSwitcher: View {
-    @ObservedObject var desk: MeshDesk
+    @ObservedObject var chatsBadge: MeshDesk.UnreadBadge
     @Binding var selection: AppStore.Tab
     @Binding var ambientEnabled: Bool
     let ambientSnapshot: AmbientRecordingController.Snapshot
@@ -4067,7 +4067,7 @@ private struct TabSwitcher: View {
                         .padding(.horizontal, 10)
                         .frame(minWidth: 52, minHeight: 24, maxHeight: 24)
                         .overlay(alignment: .topTrailing) {
-                            if tab == .chats, desk.unreadChats > 0 {
+                            if tab == .chats, chatsBadge.count > 0 {
                                 Circle().fill(Palette.accent).frame(width: 5, height: 5).padding(4)
                             }
                         }
@@ -4079,7 +4079,7 @@ private struct TabSwitcher: View {
                 .buttonStyle(.plain)
                 .onHover { hovered = $0 ? tab : (hovered == tab ? nil : hovered) }
                 .accessibilityAddTraits(active ? .isSelected : [])
-                .accessibilityLabel(tab == .chats && desk.unreadChats > 0 ? "Chats, \(desk.unreadChats) unread" : tab.rawValue)
+                .accessibilityLabel(tab == .chats && chatsBadge.count > 0 ? "Chats, \(chatsBadge.count) unread" : tab.rawValue)
             }
 
             Rectangle()

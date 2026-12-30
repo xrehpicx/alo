@@ -16,8 +16,8 @@ final class YapYapperLock: @unchecked Sendable {
 
     init(store: YapSharedStore) { self.store = store }
 
-    /// The third also has it on when the saved copies do not agree, or cannot be read.
-    var isLocked: Bool { lock.withLock { said } || store.loadPrivacyLockEnabled() || store.isPrivacyLockOnOrUnknown }
+    /// Also has it on when the saved copies do not agree, or cannot be read.
+    var isLocked: Bool { lock.withLock { said } || store.isPrivacyLockOnOrUnknown }
     func say(_ locked: Bool) { lock.withLock { said = locked } }
 }
 

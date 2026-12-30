@@ -82,28 +82,45 @@ public struct YapWaveformView: View {
 }
 
 public enum YapHaptics {
+    @MainActor private static let lightGenerator = UIImpactFeedbackGenerator(style: .light)
+    @MainActor private static let mediumGenerator = UIImpactFeedbackGenerator(style: .medium)
+    @MainActor private static let selectionGenerator = UISelectionFeedbackGenerator()
+    @MainActor private static let notificationGenerator = UINotificationFeedbackGenerator()
+
     public static func light() {
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        MainActor.assumeIsolated {
+            lightGenerator.impactOccurred()
+        }
     }
 
     public static func medium() {
-        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        MainActor.assumeIsolated {
+            mediumGenerator.impactOccurred()
+        }
     }
 
     /// One step along something: a mark on a clip, a picture of the filmstrip, a cell of the grid.
     public static func selection() {
-        UISelectionFeedbackGenerator().selectionChanged()
+        MainActor.assumeIsolated {
+            selectionGenerator.selectionChanged()
+        }
     }
 
     public static func success() {
-        UINotificationFeedbackGenerator().notificationOccurred(.success)
+        MainActor.assumeIsolated {
+            notificationGenerator.notificationOccurred(.success)
+        }
     }
 
     public static func warning() {
-        UINotificationFeedbackGenerator().notificationOccurred(.warning)
+        MainActor.assumeIsolated {
+            notificationGenerator.notificationOccurred(.warning)
+        }
     }
 
     public static func error() {
-        UINotificationFeedbackGenerator().notificationOccurred(.error)
+        MainActor.assumeIsolated {
+            notificationGenerator.notificationOccurred(.error)
+        }
     }
 }

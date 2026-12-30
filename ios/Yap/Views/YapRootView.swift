@@ -5,13 +5,16 @@ struct YapRootView: View {
     @EnvironmentObject private var model: YapAppModel
     @State private var isShowingOnboarding = false
 
-    var body: some View { YapRootTabs(chats: model.chats, watch: model.watch, isShowingOnboarding: $isShowingOnboarding) }
+    var body: some View {
+        YapRootTabs(chats: model.chats, chatsBadge: model.chats.unreadBadge, watch: model.watch, isShowingOnboarding: $isShowingOnboarding)
+    }
 }
 
 private struct YapRootTabs: View {
     @EnvironmentObject private var model: YapAppModel
-    /// How many chats have something new.
-    @ObservedObject var chats: YapChatsModel
+    let chats: YapChatsModel
+    /// How many chats have something new (isolated so typing/message traffic never re-evaluates the root TabView).
+    @ObservedObject var chatsBadge: YapChatsModel.UnreadBadge
     @ObservedObject var watch: YapWatchService
     @Binding var isShowingOnboarding: Bool
     @Environment(\.scenePhase) private var scenePhase
@@ -47,7 +50,7 @@ private struct YapRootTabs: View {
                 .tabItem {
                     Label("Chats", systemImage: "bubble.left.and.bubble.right")
                 }
-                .badge(chats.unreadChats)
+                .badge(chatsBadge.count)
                 .tag(YapTab.chats)
 
             VibesTabView()

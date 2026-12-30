@@ -35,6 +35,11 @@ final class ChatsModel: ObservableObject {
     private var saveOnArrival: Set<Data> = []
     /// Photos of chats, decoded.
     private let pictures = NSCache<NSData, NSImage>()
+    private let thumbnails: NSCache<NSData, NSImage> = {
+        let c = NSCache<NSData, NSImage>()
+        c.countLimit = 128
+        return c
+    }()
     private let notifier = ChatNotifier()
     private var observations: Set<AnyCancellable> = []
     private var turn = 0
@@ -59,6 +64,7 @@ final class ChatsModel: ObservableObject {
         voice.cancel()
         player.stop()
         pictures.removeAllObjects()
+        thumbnails.removeAllObjects()
         selected = nil
         thread = nil
         inFront = nil
@@ -71,6 +77,16 @@ final class ChatsModel: ObservableObject {
         saveOnArrival.removeAll()
         MeshKeeper.removeAll()
         ChatMedia.removeWaiting()
+    }
+
+    /// Decodes and caches an attachment thumbnail so SwiftUI bubble renders never re-decode JPEG/PNG on every pass.
+    func thumbnail(for attachment: YapMeshAttachment) -> NSImage? {
+        guard !desk.isLocked, !attachment.thumbnail.isEmpty else { return nil }
+        let key = attachment.id as NSData
+        if let cached = thumbnails.object(forKey: key) { return cached }
+        guard let decoded = NSImage(data: attachment.thumbnail) else { return nil }
+        thumbnails.setObject(decoded, forKey: key)
+        return decoded
     }
 
     // MARK: Chats
@@ -494,8 +510,14 @@ final class ChatNotifier: YapMeshNoticePosting {
     var isLocked: @Sendable () -> Bool = { true }
     private static var isApp: Bool { Bundle.main.bundleURL.pathExtension == "app" && !TestDataGuard.isRunningUnderXCTest }
 
-    /// Once, after the first message was sent.
-    static func ask() { if isApp { UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in } } }
+    private static var hasAskedAuthorization = false
+
+    /// Once per app session, after the first message was sent.
+    static func ask() {
+        guard isApp, !hasAskedAuthorization else { return }
+        hasAskedAuthorization = true
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
+    }
 
     /// macOS answers in its own time. Never on the main thread, or the lock would wait with it, and one after the
     /// other, so that nothing overtakes a withdrawal.

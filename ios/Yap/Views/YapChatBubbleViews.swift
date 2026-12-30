@@ -497,7 +497,7 @@ struct YapChatSpoken: ViewModifier {
     let message: YapMeshMessage
     let name: String
     let thread: YapChatThreadModel
-    @ObservedObject var player: YapChatPlayer
+    let player: YapChatPlayer
     let onOpen: (YapMeshMessage) -> Void
     @Environment(\.openURL) private var openURL
 
@@ -507,7 +507,7 @@ struct YapChatSpoken: ViewModifier {
         let one = content.accessibilityElement(children: .ignore).accessibilityLabel(YapMeshWords.spoken(message, name: name))
         if case .text(let text) = message.body {
             // What is pressed inside of it is among the things that can be done to it.
-            let rich = YapMeshRichText(text), links = rich.links, code = rich.code
+            let rich = YapMeshRichText.cached(text), links = rich.links, code = rich.code
             one.accessibilityActions {
                 ForEach(links.indices, id: \.self) { index in
                     Button("Open \(links[index].host ?? "Link")") {
@@ -519,10 +519,21 @@ struct YapChatSpoken: ViewModifier {
         } else if let attachment, attachment.kind == .photo || attachment.kind.isFile {
             one.accessibilityAddTraits(.isButton).accessibilityAction { onOpen(message) }
         } else if let attachment, attachment.bytes > 0 {
-            one.modifier(YapChatSpokenTime(clock: player.clock(of: message.id), isCurrent: player.current == message.id, length: attachment.duration))
+            one.modifier(YapChatSpokenAudio(player: player, messageId: message.id, length: attachment.duration))
                 .accessibilityAction { thread.press(message) }
                 .accessibilityAdjustableAction { thread.step(message, isForward: $0 == .increment) }
         } else { one }
+    }
+}
+
+/// Observes `YapChatPlayer` only on audio attachment rows so text/photo rows never re-render on audio playback.
+private struct YapChatSpokenAudio: ViewModifier {
+    @ObservedObject var player: YapChatPlayer
+    let messageId: Data
+    let length: TimeInterval
+
+    func body(content: Content) -> some View {
+        content.modifier(YapChatSpokenTime(clock: player.clock(of: messageId), isCurrent: player.current == messageId, length: length))
     }
 }
 
@@ -555,7 +566,7 @@ private struct YapChatPhoto: View {
     var body: some View {
         ZStack {
             YapEditorialPalette.stage
-            if let image = picture ?? UIImage(data: media.attachment.thumbnail) {
+            if let image = picture ?? chats.thumbnail(for: media.attachment) {
                 Image(uiImage: image).resizable().scaledToFill().frame(width: width, height: width / ratio).clipped()
                     .blur(radius: picture == nil && media.standing != .here ? 6 : 0, opaque: true)
             }
@@ -661,7 +672,7 @@ struct YapChatPhotoViewer: View {
     private var picturePage: some View {
         ZStack {
             Color.black.opacity(1.0 - min(0.5, Double(abs(pull)) / 500.0)).ignoresSafeArea()
-            if let media, let image = picture ?? UIImage(data: media.attachment.thumbnail) {
+            if let media, let image = picture ?? chats.thumbnail(for: media.attachment) {
                 YapChatZoom(image: image, isZoomed: $isZoomed)
                     .offset(y: pull)
                     .ignoresSafeArea()
@@ -797,7 +808,7 @@ struct YapMeshMessageText<Footer: View>: View {
     @Environment(\.colorScheme) private var scheme
 
     init(_ source: String, mine: Bool, isLocked: @escaping () -> Bool, copy: @escaping (String) -> Bool, @ViewBuilder footer: () -> Footer) {
-        rich = YapMeshRichText(source)
+        rich = YapMeshRichText.cached(source)
         self.mine = mine
         self.isLocked = isLocked
         self.copy = copy
