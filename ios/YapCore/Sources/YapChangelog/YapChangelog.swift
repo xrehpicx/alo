@@ -210,6 +210,16 @@ public enum YapChangelog {
     public static let entries: [YapChangelogEntry] = [
         YapChangelogEntry(
             version: "0.1.88",
+            build: 51,
+            date: "2026-12-31",
+            headline: "Optional TinyASR 75-language on-device CPU speech engine in Settings → Speech Models.",
+            highlights: [
+                YapChangelogHighlight("TinyASR 75-Language CPU Engine", "Adds an optional on-device TinyASR CPU speech engine (~35 MB per pack) covering 75 languages — including Hindi, Indic, CJK, and Arabic — configurable under Settings → Speech Models in alo.", category: .models),
+                YapChangelogHighlight("Fail-Closed Privacy Lock Guard", "TinyASR model downloads and on-device transcription strictly honor alo Privacy Lock and fail closed whenever Privacy Lock is active.", category: .privacy)
+            ]
+        ),
+        YapChangelogEntry(
+            version: "0.1.88",
             build: 50,
             date: "2026-12-30",
             headline: "Silky-smooth chat send and receive, plus cleaner dictation guards.",
