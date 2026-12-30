@@ -537,10 +537,86 @@ final class SpeakerSortTests: XCTestCase {
     func testErasingTheJournalLeavesNoCopyOfTheWords() throws {
         let done = try run("assign", "session-one:S1", "--to", "Priya", "--by", "codex")
         let file = dir.appendingPathComponent(SpeakerOperationJournal.fileName)
-        XCTAssertTrue(try String(contentsOf: file, encoding: .utf8).contains("turn c"), "undo needs the transcript as it was")
+        let contents = try String(contentsOf: file, encoding: .utf8)
+        XCTAssertFalse(contents.contains("turn c"), "compact speaker patches never duplicate transcript words")
         SpeakerOperationJournal.erase(in: dir)
         XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
         XCTAssertEqual(refusal("undo", try XCTUnwrap(done["operationId"] as? String))?.code, .notFound)
+    }
+
+    func testLegacyFullTranscriptJournalCompactsAndStillUndoes() throws {
+        // Synthesize a legacy full-transcript journal entry alongside a real assign operation.
+        let beforeData = transcript
+        let beforeDoc = doc
+        let done = try run("assign", "session-one:S1", "--to", "Priya", "--by", "codex")
+        let opId = try XCTUnwrap(done["operationId"] as? String)
+
+        // Rewrite the journal line in legacy format (full transcript, no speakerPatch).
+        var ops = SpeakerOperationJournal.load(in: dir)
+        XCTAssertEqual(ops.count, 1)
+        ops[0].inverse?.transcript = beforeDoc
+        ops[0].inverse?.speakerPatch = nil
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let legacyData = try encoder.encode(ops[0]) + Data([0x0A])
+        let journalURL = dir.appendingPathComponent(SpeakerOperationJournal.fileName)
+        try legacyData.write(to: journalURL, options: .atomic)
+        XCTAssertTrue(String(decoding: legacyData, as: UTF8.self).contains("turn c"))
+
+        let stats = SpeakerOperationJournal.compact(in: dir)
+        XCTAssertEqual(stats.sessionsCompacted, 1)
+        XCTAssertGreaterThan(stats.bytesSaved, 0)
+        let compactedText = try String(contentsOf: journalURL, encoding: .utf8)
+        XCTAssertFalse(compactedText.contains("turn c"), "compaction strips legacy full transcript words")
+
+        // Undo must still work identically after compaction.
+        try run("undo", opId, "--by", "codex")
+        XCTAssertEqual(transcript, beforeData)
+    }
+
+    func testSweepFinalizedArtifactsCleansOrphanedWavsLiveLogAndLegacyJournals() throws {
+        // Mark session completed and add audio.m4a + lingering wavs + live.jsonl.
+        var completed = doc
+        completed.status = .completed
+        try MeetingStore.saveTranscript(completed, in: dir)
+        try Data(repeating: 0xAA, count: 1024).write(to: dir.appendingPathComponent("audio.m4a"))
+        try Data("{\"id\":\"seg-1\"}\n".utf8).write(to: dir.appendingPathComponent("live.jsonl"))
+        let micDir = dir.appendingPathComponent("mic", isDirectory: true)
+        try FileManager.default.createDirectory(at: micDir, withIntermediateDirectories: true)
+        let orphanWav = micDir.appendingPathComponent("chunk-000.wav")
+        try Data(repeating: 0x55, count: 2048).write(to: orphanWav)
+
+        let stats = MeetingRetentionManager.sweepFinalizedArtifacts(root: root)
+        XCTAssertEqual(stats.liveLogsRemoved, 1)
+        XCTAssertEqual(stats.wavSessionsCleaned, 1)
+        XCTAssertGreaterThanOrEqual(stats.bytesReclaimed, 2048)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: orphanWav.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dir.appendingPathComponent("live.jsonl").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: dir.appendingPathComponent("audio.m4a").path))
+    }
+
+    func testAudioPlaybackAgeTelemetryBucketsAndRespectsPrivacyLock() throws {
+        XCTAssertEqual(AudioPlaybackAgeTelemetry.AgeBucket.bucket(forAgeSeconds: 3600), .under24h)
+        XCTAssertEqual(AudioPlaybackAgeTelemetry.AgeBucket.bucket(forAgeSeconds: 3 * 86_400), .days1To7)
+        XCTAssertEqual(AudioPlaybackAgeTelemetry.AgeBucket.bucket(forAgeSeconds: 14 * 86_400), .days7To30)
+        XCTAssertEqual(AudioPlaybackAgeTelemetry.AgeBucket.bucket(forAgeSeconds: 45 * 86_400), .over30d)
+
+        let telemetryFile = root.appendingPathComponent("audio-playback-age.json")
+        let now = ISO8601DateFormatter().date(from: "2026-12-30T10:00:00Z")!
+
+        // Privacy Lock active -> fails closed, writes nothing.
+        XCTAssertFalse(AudioPlaybackAgeTelemetry.recordPlayback(
+            in: dir, fileURL: telemetryFile, now: now, isPrivacyLocked: { true }))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: telemetryFile.path))
+
+        // Unlocked -> records 7-30d bucket for ambient session with zero PII.
+        XCTAssertTrue(AudioPlaybackAgeTelemetry.recordPlayback(
+            in: dir, fileURL: telemetryFile, now: now, isPrivacyLocked: { false }))
+        let counters = AudioPlaybackAgeTelemetry.load(from: telemetryFile)
+        XCTAssertEqual(counters.count(kind: .ambient, bucket: .days7To30), 1)
+        let raw = try String(contentsOf: telemetryFile, encoding: .utf8)
+        XCTAssertFalse(raw.contains("session-one"))
+        XCTAssertFalse(raw.contains("Standup"))
     }
 
     func testASessionBeingRecordedIsLeftAlone() throws {

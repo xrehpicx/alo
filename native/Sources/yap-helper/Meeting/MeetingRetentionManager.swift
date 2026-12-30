@@ -575,6 +575,7 @@ enum MeetingStorageTier {
 
         removeWAVFiles(in: sessionDir.appendingPathComponent("mic", isDirectory: true))
         removeWAVFiles(in: sessionDir.appendingPathComponent("sys", isDirectory: true))
+        try? fm.removeItem(at: sessionDir.appendingPathComponent("live.jsonl"))
     }
 
     /// Archives raw WAVs for finalized collaborative room sessions after `audio.m4a` and
@@ -601,6 +602,7 @@ enum MeetingStorageTier {
         if fm.fileExists(atPath: peersDir.path) {
             try? fm.removeItem(at: peersDir)
         }
+        try? fm.removeItem(at: sessionDir.appendingPathComponent("live.jsonl"))
     }
 
     static func removeWAVFiles(in dir: URL) {
@@ -860,6 +862,117 @@ enum MeetingRetentionManager {
         if fm.fileExists(atPath: peersDir.path) {
             try? fm.removeItem(at: peersDir)
         }
+        try? fm.removeItem(at: sessionDir.appendingPathComponent("live.jsonl"))
+    }
+
+    struct HousekeepingStats: Equatable, Sendable {
+        var wavSessionsCleaned: Int = 0
+        var liveLogsRemoved: Int = 0
+        var journalsCompacted: Int = 0
+        var bytesReclaimed: Int64 = 0
+    }
+
+    /// Sweeps safe, already-obsolete artifacts across finalized, unlocked, unsealed sessions:
+    /// 1. Compacts legacy full-transcript `speaker-operations.jsonl` journals into tiny diffs.
+    /// 2. Removes lingering `live.jsonl` scratch files once `transcript.json` is `.completed`.
+    /// 3. Removes orphaned `mic/*.wav`, `sys/*.wav`, and `peers/` chunks from finalized sessions
+    ///    that already have verified playback audio (and dual-channel archives when applicable).
+    @discardableResult
+    static func sweepFinalizedArtifacts(
+        root: URL = MeetingStore.rootDirectory,
+        activeSessionId: String? = nil
+    ) -> HousekeepingStats {
+        let fm = FileManager.default
+        guard let dirs = try? fm.contentsOfDirectory(
+            at: root, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles])
+        else { return HousekeepingStats() }
+
+        var stats = HousekeepingStats()
+        for dir in dirs {
+            guard (try? dir.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { continue }
+            let id = dir.lastPathComponent
+            if id == activeSessionId || MeetingStore.isSessionLocked(dir) || AmbientVault.isSessionEncrypted(in: dir) {
+                continue
+            }
+
+            let compact = SpeakerOperationJournal.compact(in: dir)
+            stats.journalsCompacted += compact.sessionsCompacted
+            stats.bytesReclaimed += compact.bytesSaved
+
+            let transcriptURL = dir.appendingPathComponent("transcript.json")
+            guard fm.fileExists(atPath: transcriptURL.path),
+                  let doc = MeetingStore.loadTranscript(in: dir),
+                  doc.status == .completed
+            else { continue }
+
+            let liveURL = dir.appendingPathComponent("live.jsonl")
+            if let liveSize = (try? fm.attributesOfItem(atPath: liveURL.path)[.size] as? NSNumber)?.int64Value {
+                if (try? fm.removeItem(at: liveURL)) != nil {
+                    stats.liveLogsRemoved += 1
+                    stats.bytesReclaimed += liveSize
+                }
+            }
+
+            guard MeetingStorageTier.hasUsablePlaybackAudio(in: dir) else { continue }
+            let micDir = dir.appendingPathComponent("mic", isDirectory: true)
+            let sysDir = dir.appendingPathComponent("sys", isDirectory: true)
+            let peersDir = dir.appendingPathComponent("peers", isDirectory: true)
+            let micWavs = wavURLs(in: micDir)
+            let sysWavs = wavURLs(in: sysDir)
+            let hasPeers = fm.fileExists(atPath: peersDir.path)
+            guard !micWavs.isEmpty || !sysWavs.isEmpty || hasPeers else { continue }
+
+            let isImportedCollab = CollabSessionState.load(in: dir)?.phase == .packageImported
+            let hasDualArchives =
+                fm.fileExists(atPath: dir.appendingPathComponent(MeetingStorageTier.micArchiveName).path)
+                && fm.fileExists(atPath: dir.appendingPathComponent(MeetingStorageTier.sysArchiveName).path)
+            let safeToDropMicSys = isImportedCollab || sysWavs.isEmpty || doc.captureMode == .singleMic || hasDualArchives
+
+            var removedAnyWav = false
+            if safeToDropMicSys {
+                for url in micWavs + sysWavs {
+                    let sz = (try? fm.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value ?? 0
+                    if (try? fm.removeItem(at: url)) != nil {
+                        stats.bytesReclaimed += sz
+                        removedAnyWav = true
+                    }
+                }
+            }
+            if hasPeers {
+                let peersBytes = directoryRegularBytes(in: peersDir)
+                if (try? fm.removeItem(at: peersDir)) != nil {
+                    stats.bytesReclaimed += peersBytes
+                    removedAnyWav = true
+                }
+            }
+            if removedAnyWav {
+                stats.wavSessionsCleaned += 1
+            }
+        }
+        return stats
+    }
+
+    private static func wavURLs(in dir: URL) -> [URL] {
+        guard let items = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else {
+            return []
+        }
+        return items.filter { $0.pathExtension.lowercased() == "wav" }
+    }
+
+    private static func directoryRegularBytes(in dir: URL) -> Int64 {
+        let fm = FileManager.default
+        var total: Int64 = 0
+        if let enumerator = fm.enumerator(
+            at: dir, includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey], options: []
+        ) {
+            for case let url as URL in enumerator {
+                if let vals = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                   vals.isRegularFile == true, let sz = vals.fileSize {
+                    total += Int64(sz)
+                }
+            }
+        }
+        return total
     }
 
     /// Permanently scrubs a session directory via `unlink` / `removeItem` (never `trashItem`) for

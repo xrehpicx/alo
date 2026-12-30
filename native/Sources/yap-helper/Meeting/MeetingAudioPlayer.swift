@@ -69,6 +69,7 @@ final class MeetingAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegat
     private var loadGeneration: UInt64 = 0
     private var loadedRevisionKey: String?
     private var sessionDirectory: URL?
+    private var hasRecordedPlaybackTelemetryForLoad = false
     private var originalAudioURL: URL?
     private var isolatedVoicesURL: URL?
     private var isolationTask: Task<Void, Never>?
@@ -104,6 +105,7 @@ final class MeetingAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegat
         if sessionId != nil { sessionId = nil }
         loadedRevisionKey = nil
         sessionDirectory = nil
+        hasRecordedPlaybackTelemetryForLoad = false
         originalAudioURL = nil
         isolatedVoicesURL = nil
         if isLoading { isLoading = false }
@@ -129,6 +131,7 @@ final class MeetingAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegat
         self.sessionId = sessionId
         self.loadedRevisionKey = key
         self.sessionDirectory = directory
+        self.hasRecordedPlaybackTelemetryForLoad = false
         self.originalAudioURL = nil
         self.isolatedVoicesURL = nil
         self.isLoading = true
@@ -233,6 +236,7 @@ final class MeetingAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegat
         self.sessionId = sessionId
         self.loadedRevisionKey = key
         self.sessionDirectory = nil
+        self.hasRecordedPlaybackTelemetryForLoad = false
         self.originalAudioURL = nil
         self.isolatedVoicesURL = nil
         self.hasCachedIsolatedVoices = false
@@ -336,6 +340,7 @@ final class MeetingAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegat
             if player.play() {
                 isPlaying = true
                 startTimer()
+                recordPlaybackAgeIfNeeded()
             }
         }
     }
@@ -384,6 +389,7 @@ final class MeetingAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegat
         if player.play() {
             isPlaying = true
             startTimer()
+            recordPlaybackAgeIfNeeded()
         }
     }
 
@@ -525,6 +531,15 @@ final class MeetingAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegat
             activeClipRange = start...end
             isPlaying = true
             startTimer()
+            recordPlaybackAgeIfNeeded()
+        }
+    }
+
+    private func recordPlaybackAgeIfNeeded() {
+        guard !hasRecordedPlaybackTelemetryForLoad, let dir = sessionDirectory else { return }
+        hasRecordedPlaybackTelemetryForLoad = true
+        DispatchQueue.global(qos: .utility).async {
+            AudioPlaybackAgeTelemetry.recordPlayback(in: dir)
         }
     }
 
@@ -993,5 +1008,127 @@ final class MeetingAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegat
     private func stopTimer() {
         tickTimer?.invalidate()
         tickTimer = nil
+    }
+}
+
+// MARK: - Zero-PII Audio Playback-Age Counter
+
+/// Aggregate-only local counter recording how old a recording is when the user plays it back.
+/// Stores strictly `(sessionKind, ageBucket) -> count` with zero session IDs, titles, or text,
+/// and fails closed under Privacy Lock.
+enum AudioPlaybackAgeTelemetry {
+    enum SessionKind: String, Codable, CaseIterable, Sendable {
+        case ambient
+        case meeting
+    }
+
+    enum AgeBucket: String, Codable, CaseIterable, Sendable {
+        case under24h = "<24h"
+        case days1To7 = "1-7d"
+        case days7To30 = "7-30d"
+        case over30d = "30d+"
+
+        static func bucket(forAgeSeconds age: TimeInterval) -> AgeBucket {
+            let safe = max(0, age)
+            if safe < 86_400 { return .under24h }
+            if safe < 7 * 86_400 { return .days1To7 }
+            if safe < 30 * 86_400 { return .days7To30 }
+            return .over30d
+        }
+    }
+
+    struct Counters: Codable, Equatable, Sendable {
+        var version: Int = 1
+        var ambient: [String: Int] = [:]
+        var meeting: [String: Int] = [:]
+
+        mutating func increment(kind: SessionKind, bucket: AgeBucket) {
+            switch kind {
+            case .ambient:
+                ambient[bucket.rawValue, default: 0] += 1
+            case .meeting:
+                meeting[bucket.rawValue, default: 0] += 1
+            }
+        }
+
+        func count(kind: SessionKind, bucket: AgeBucket) -> Int {
+            switch kind {
+            case .ambient: return ambient[bucket.rawValue] ?? 0
+            case .meeting: return meeting[bucket.rawValue] ?? 0
+            }
+        }
+    }
+
+    private static let lock = NSLock()
+
+    static var defaultFileURL: URL {
+        Paths.support
+            .appendingPathComponent("telemetry", isDirectory: true)
+            .appendingPathComponent("audio-playback-age.json")
+    }
+
+    static func load(from fileURL: URL = defaultFileURL) -> Counters {
+        lock.withLock { loadUnlocked(from: fileURL) }
+    }
+
+    @discardableResult
+    static func recordPlayback(
+        in sessionDir: URL,
+        fileURL: URL = defaultFileURL,
+        now: Date = Date(),
+        isPrivacyLocked: () -> Bool = { JournalCLI.isPrivacyLocked() }
+    ) -> Bool {
+        guard !isPrivacyLocked(), !AmbientVault.isSessionEncrypted(in: sessionDir) else {
+            return false
+        }
+        let iso = ISO8601DateFormatter()
+        let kind: SessionKind
+        let createdDate: Date?
+        if let summary = MeetingStore.loadSummary(in: sessionDir) {
+            kind = summary.isAmbient ? .ambient : .meeting
+            createdDate = iso.date(from: summary.createdAt)
+        } else if let doc = MeetingStore.loadTranscript(in: sessionDir) {
+            kind = doc.isAmbient ? .ambient : .meeting
+            createdDate = iso.date(from: doc.createdAt)
+        } else {
+            return false
+        }
+        let fallbackDate = (try? FileManager.default.attributesOfItem(
+            atPath: sessionDir.appendingPathComponent("audio.m4a").path)[.creationDate] as? Date)
+        guard let origin = createdDate ?? fallbackDate else { return false }
+        let bucket = AgeBucket.bucket(forAgeSeconds: now.timeIntervalSince(origin))
+        return record(kind: kind, bucket: bucket, fileURL: fileURL, isPrivacyLocked: isPrivacyLocked)
+    }
+
+    @discardableResult
+    static func record(
+        kind: SessionKind,
+        bucket: AgeBucket,
+        fileURL: URL = defaultFileURL,
+        isPrivacyLocked: () -> Bool = { JournalCLI.isPrivacyLocked() }
+    ) -> Bool {
+        guard !isPrivacyLocked() else { return false }
+        return lock.withLock {
+            var counters = loadUnlocked(from: fileURL)
+            counters.increment(kind: kind, bucket: bucket)
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            guard let data = try? encoder.encode(counters) else { return false }
+            let dir = fileURL.deletingLastPathComponent()
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            do {
+                try data.write(to: fileURL, options: .atomic)
+                return true
+            } catch {
+                return false
+            }
+        }
+    }
+
+    private static func loadUnlocked(from fileURL: URL) -> Counters {
+        guard let data = try? Data(contentsOf: fileURL),
+              let decoded = try? JSONDecoder().decode(Counters.self, from: data)
+        else { return Counters() }
+        return decoded
     }
 }

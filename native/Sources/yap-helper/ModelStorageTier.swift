@@ -245,16 +245,23 @@ struct ModelStorageRoots: Sendable, Equatable {
     var yapModelsRoot: URL
     /// Yap Application Support root (used only to query free disk space; NEVER deleted).
     var yapSupportRoot: URL
+    /// Compiled CoreML / ANE bundle caches (`com.apple.e5rt.e5bundlecache`) that macOS regenerates on demand.
+    var compiledCacheRoots: [URL]
     /// Whether `live` bundle resources (e.g. bundled YapRepair / CED-Tiny inside Yap.app) and HF cache fallback are checked.
     var isLiveEnvironment: Bool
 
     static var live: ModelStorageRoots {
         let home = FileManager.default.homeDirectoryForCurrentUser
+        let caches = home.appendingPathComponent("Library/Caches", isDirectory: true)
         return ModelStorageRoots(
             fluidAudioModelsRoot: home.appendingPathComponent("Library/Application Support/FluidAudio/Models", isDirectory: true),
             ttsModelsRoot: home.appendingPathComponent(".cache/fluidaudio/Models", isDirectory: true),
             yapModelsRoot: Paths.support.appendingPathComponent("models", isDirectory: true),
             yapSupportRoot: Paths.support,
+            compiledCacheRoots: [
+                caches.appendingPathComponent("com.yap-dictate.app/com.apple.e5rt.e5bundlecache", isDirectory: true),
+                caches.appendingPathComponent("yap-helper/com.apple.e5rt.e5bundlecache", isDirectory: true),
+            ],
             isLiveEnvironment: true
         )
     }
@@ -266,6 +273,10 @@ struct ModelStorageRoots: Sendable, Equatable {
             ttsModelsRoot: baseDirectory.appendingPathComponent("fluidaudio-tts/Models", isDirectory: true),
             yapModelsRoot: baseDirectory.appendingPathComponent("yap/models", isDirectory: true),
             yapSupportRoot: baseDirectory.appendingPathComponent("yap", isDirectory: true),
+            compiledCacheRoots: [
+                baseDirectory.appendingPathComponent("Caches/com.yap-dictate.app/com.apple.e5rt.e5bundlecache", isDirectory: true),
+                baseDirectory.appendingPathComponent("Caches/yap-helper/com.apple.e5rt.e5bundlecache", isDirectory: true),
+            ],
             isLiveEnvironment: false
         )
     }
@@ -419,6 +430,29 @@ enum ModelTierInstallStatus: Equatable, Sendable {
     }
 }
 
+struct ModelCacheSweepSummary: Equatable, Sendable {
+    /// Compiled CoreML / ANE `com.apple.e5rt.e5bundlecache` bytes (regenerated lazily by macOS).
+    var compiledCacheBytes: Int64 = 0
+    /// Incomplete downloads / backup leftovers (`*.partial`, `*-bak`, `*.tmp`) under managed model roots.
+    var incompleteBytes: Int64 = 0
+    var incompleteCount: Int = 0
+    /// Downloaded non-selected local image/LLM models and retired model folders under `yap/models`.
+    var unusedModelBytes: Int64 = 0
+    var unusedModelCount: Int = 0
+
+    var totalReclaimableBytes: Int64 {
+        compiledCacheBytes + incompleteBytes + unusedModelBytes
+    }
+
+    static let empty = ModelCacheSweepSummary()
+}
+
+struct ModelCacheCleanupResult: Equatable, Sendable {
+    var deletedPaths: [URL] = []
+    var reclaimedBytes: Int64 = 0
+    var errors: [String] = []
+}
+
 struct ModelTierDiskUsageSnapshot: Equatable, Sendable {
     /// Non-overlapping on-disk bytes strictly inside each tier's own managed cache directories.
     let bytesByTier: [ModelStorageTier: Int64]
@@ -430,6 +464,8 @@ struct ModelTierDiskUsageSnapshot: Equatable, Sendable {
     let componentInstalled: [ModelStorageComponent: Bool]
     /// Tier install status across each tier's cumulative components.
     let installStatusByTier: [ModelStorageTier: ModelTierInstallStatus]
+    /// Reclaimable compiled CoreML caches, incomplete downloads, and unused alternate model weights.
+    let cacheSweep: ModelCacheSweepSummary
     /// Real free disk space on the target volume.
     let freeDiskBytes: Int64
     /// Real unified RAM.
@@ -472,6 +508,7 @@ struct ModelTierDiskUsageSnapshot: Equatable, Sendable {
             componentBytes: [:],
             componentInstalled: [:],
             installStatusByTier: [.core: .notInstalled, .smart: .notInstalled, .studio: .notInstalled],
+            cacheSweep: .empty,
             freeDiskBytes: 0,
             ramBytes: rec.ramBytes,
             recommendation: rec
@@ -505,6 +542,7 @@ enum ModelStorageInspector {
     static func inspect(
         roots: ModelStorageRoots = .live,
         llmChoice: LocalLLMModelChoice = .auto,
+        imageChoice: LocalImageModelChoice = .flux2Klein4B,
         freeDiskBytes: Int64? = nil,
         ramBytes: UInt64? = nil,
         fileManager: FileManager = .default
@@ -556,6 +594,12 @@ enum ModelStorageInspector {
         let resolvedFreeDisk = freeDiskBytes ?? ModelTierRecommender.queryFreeDiskBytes(at: roots.yapSupportRoot)
         let resolvedRAM = ramBytes ?? ProcessInfo.processInfo.physicalMemory
         let recommendation = ModelTierRecommender.recommend(freeDiskBytes: resolvedFreeDisk, ramBytes: resolvedRAM)
+        let cacheSweep = inspectCacheSweep(
+            roots: roots,
+            activeLLM: llmChoice,
+            activeImageModel: imageChoice,
+            fileManager: fileManager
+        )
 
         return ModelTierDiskUsageSnapshot(
             bytesByTier: bytesByTier,
@@ -563,6 +607,7 @@ enum ModelStorageInspector {
             componentBytes: compBytes,
             componentInstalled: compInstalled,
             installStatusByTier: statuses,
+            cacheSweep: cacheSweep,
             freeDiskBytes: resolvedFreeDisk,
             ramBytes: resolvedRAM,
             recommendation: recommendation
@@ -572,11 +617,212 @@ enum ModelStorageInspector {
     /// Asynchronously computes the storage snapshot off the main thread.
     static func inspectAsync(
         roots: ModelStorageRoots = .live,
-        llmChoice: LocalLLMModelChoice = .auto
+        llmChoice: LocalLLMModelChoice = .auto,
+        imageChoice: LocalImageModelChoice = .flux2Klein4B
     ) async -> ModelTierDiskUsageSnapshot {
         await Task.detached(priority: .utility) {
-            inspect(roots: roots, llmChoice: llmChoice)
+            inspect(roots: roots, llmChoice: llmChoice, imageChoice: imageChoice)
         }.value
+    }
+
+    // MARK: - Compiled Cache, Incomplete Download & Unused Model Sweeper
+
+    /// Retired model folders previously written inside `yap/models` that are no longer used by alo.
+    private static let retiredYapModelFolders: Set<String> = [
+        "sdxs-dreamshaper-ane",
+    ]
+
+    private static func isIncompleteArtifactName(_ name: String) -> Bool {
+        let lower = name.lowercased()
+        return lower.hasSuffix(".partial")
+            || lower.hasSuffix("-bak")
+            || lower.hasSuffix(".bak")
+            || lower.hasSuffix(".tmp")
+            || lower.hasSuffix(".download")
+    }
+
+    static func incompleteArtifactURLs(
+        roots: ModelStorageRoots = .live,
+        minAgeSeconds: TimeInterval = 0,
+        now: Date = Date(),
+        fileManager: FileManager = .default
+    ) -> [URL] {
+        var found: [URL] = []
+        for root in roots.allowedManagedModelRoots {
+            guard let items = try? fileManager.contentsOfDirectory(
+                at: root,
+                includingPropertiesForKeys: [.contentModificationDateKey],
+                options: []
+            ) else { continue }
+            for item in items where isIncompleteArtifactName(item.lastPathComponent) {
+                if minAgeSeconds > 0,
+                   let mtime = try? item.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
+                   now.timeIntervalSince(mtime) < minAgeSeconds
+                {
+                    continue
+                }
+                found.append(item.standardizedFileURL)
+            }
+        }
+        return found
+    }
+
+    static func unusedModelURLs(
+        roots: ModelStorageRoots = .live,
+        activeLLM: LocalLLMModelChoice = .auto,
+        activeImageModel: LocalImageModelChoice = .flux2Klein4B,
+        fileManager: FileManager = .default
+    ) -> [URL] {
+        var found: [URL] = []
+        let yapModels = roots.yapModelsRoot.standardizedFileURL
+
+        // Non-selected local image models inside `yap/models/`.
+        for choice in LocalImageModelChoice.allCases where choice != activeImageModel {
+            let dir = yapModels.appendingPathComponent(choice.cacheFolderName, isDirectory: true).standardizedFileURL
+            if fileManager.fileExists(atPath: dir.path) {
+                found.append(dir)
+            }
+        }
+
+        // Retired model folders inside `yap/models/`.
+        for retired in retiredYapModelFolders.sorted() {
+            let dir = yapModels.appendingPathComponent(retired, isDirectory: true).standardizedFileURL
+            if fileManager.fileExists(atPath: dir.path) {
+                found.append(dir)
+            }
+        }
+
+        // Non-selected MLX LLM repos inside `yap/models/mlx/`.
+        let resolvedLLM = activeLLM.resolved()
+        let activeRepo = resolvedLLM.mlxRepoID
+        let mlxRoot = yapModels.appendingPathComponent("mlx", isDirectory: true)
+        for choice in LocalLLMModelChoice.allCases {
+            guard choice.engine == .mlx, let repo = choice.mlxRepoID, repo != activeRepo else { continue }
+            let dir = repo.split(separator: "/").reduce(mlxRoot) {
+                $0.appendingPathComponent(String($1), isDirectory: true)
+            }.standardizedFileURL
+            if fileManager.fileExists(atPath: dir.path) {
+                found.append(dir)
+            }
+        }
+
+        return found
+    }
+
+    static func inspectCacheSweep(
+        roots: ModelStorageRoots = .live,
+        activeLLM: LocalLLMModelChoice = .auto,
+        activeImageModel: LocalImageModelChoice = .flux2Klein4B,
+        fileManager: FileManager = .default
+    ) -> ModelCacheSweepSummary {
+        var summary = ModelCacheSweepSummary()
+        for cacheRoot in roots.compiledCacheRoots {
+            summary.compiledCacheBytes += directorySize(cacheRoot, fileManager: fileManager)
+        }
+        let incomplete = incompleteArtifactURLs(roots: roots, minAgeSeconds: 0, fileManager: fileManager)
+        summary.incompleteCount = incomplete.count
+        summary.incompleteBytes = incomplete.reduce(0) { $0 + directorySize($1, fileManager: fileManager) }
+
+        let unused = unusedModelURLs(
+            roots: roots,
+            activeLLM: activeLLM,
+            activeImageModel: activeImageModel,
+            fileManager: fileManager
+        )
+        summary.unusedModelCount = unused.count
+        summary.unusedModelBytes = unused.reduce(0) { $0 + directorySize($1, fileManager: fileManager) }
+        return summary
+    }
+
+    /// Automatically cleans stale incomplete downloads (`*.partial`, `*-bak`, `*.tmp`) older than
+    /// `minAgeSeconds` under managed model roots. Safe to run on startup when no download is active.
+    @discardableResult
+    static func sweepStaleIncompleteDownloads(
+        roots: ModelStorageRoots = .live,
+        minAgeSeconds: TimeInterval = 3600,
+        now: Date = Date(),
+        fileManager: FileManager = .default
+    ) -> ModelCacheCleanupResult {
+        let allowed = roots.allowedManagedModelRoots
+        var result = ModelCacheCleanupResult()
+        for url in incompleteArtifactURLs(roots: roots, minAgeSeconds: minAgeSeconds, now: now, fileManager: fileManager) {
+            guard isStrictDescendant(url, ofAny: allowed), fileManager.fileExists(atPath: url.path) else { continue }
+            let sz = directorySize(url, fileManager: fileManager)
+            do {
+                try fileManager.removeItem(at: url)
+                result.deletedPaths.append(url)
+                result.reclaimedBytes += sz
+            } catch {
+                result.errors.append("Could not remove \(url.lastPathComponent): \(error.localizedDescription)")
+            }
+        }
+        return result
+    }
+
+    /// Cleans compiled CoreML / ANE `com.apple.e5rt.e5bundlecache`, incomplete downloads, and/or
+    /// unused alternate model weights strictly inside allowlisted roots. Never touches user data.
+    @discardableResult
+    static func cleanCachesAndUnusedModels(
+        roots: ModelStorageRoots = .live,
+        activeLLM: LocalLLMModelChoice = .auto,
+        activeImageModel: LocalImageModelChoice = .flux2Klein4B,
+        includeCompiledCache: Bool = true,
+        includeIncomplete: Bool = true,
+        includeUnusedModels: Bool = true,
+        fileManager: FileManager = .default
+    ) -> ModelCacheCleanupResult {
+        var result = ModelCacheCleanupResult()
+        let allowedModels = roots.allowedManagedModelRoots
+
+        if includeCompiledCache {
+            for cacheRoot in roots.compiledCacheRoots {
+                let canonical = cacheRoot.standardizedFileURL
+                guard canonical.lastPathComponent == "com.apple.e5rt.e5bundlecache",
+                      fileManager.fileExists(atPath: canonical.path),
+                      let children = try? fileManager.contentsOfDirectory(at: canonical, includingPropertiesForKeys: nil)
+                else { continue }
+                for child in children {
+                    let item = child.standardizedFileURL
+                    guard isStrictDescendant(item, ofAny: [canonical]) else { continue }
+                    let sz = directorySize(item, fileManager: fileManager)
+                    do {
+                        try fileManager.removeItem(at: item)
+                        result.deletedPaths.append(item)
+                        result.reclaimedBytes += sz
+                    } catch {
+                        result.errors.append("Could not clear \(item.lastPathComponent): \(error.localizedDescription)")
+                    }
+                }
+            }
+        }
+
+        if includeIncomplete {
+            let swept = sweepStaleIncompleteDownloads(roots: roots, minAgeSeconds: 0, fileManager: fileManager)
+            result.deletedPaths.append(contentsOf: swept.deletedPaths)
+            result.reclaimedBytes += swept.reclaimedBytes
+            result.errors.append(contentsOf: swept.errors)
+        }
+
+        if includeUnusedModels {
+            for url in unusedModelURLs(
+                roots: roots,
+                activeLLM: activeLLM,
+                activeImageModel: activeImageModel,
+                fileManager: fileManager
+            ) {
+                guard isStrictDescendant(url, ofAny: allowedModels), fileManager.fileExists(atPath: url.path) else { continue }
+                let sz = directorySize(url, fileManager: fileManager)
+                do {
+                    try fileManager.removeItem(at: url)
+                    result.deletedPaths.append(url)
+                    result.reclaimedBytes += sz
+                } catch {
+                    result.errors.append("Could not remove \(url.lastPathComponent): \(error.localizedDescription)")
+                }
+            }
+        }
+
+        return result
     }
 
     /// Safely deletes ONLY cached model weight directories belonging to tiers strictly above `targetTier`.
@@ -764,13 +1010,57 @@ final class ModelStorageManager: ObservableObject {
 
     var isDownloading: Bool { activeDownloadTier != nil }
 
-    func refresh(llmChoice: LocalLLMModelChoice = .auto) {
+    func refresh(
+        llmChoice: LocalLLMModelChoice = .auto,
+        imageChoice: LocalImageModelChoice = .flux2Klein4B
+    ) {
         refreshTask?.cancel()
         refreshTask = Task { [weak self] in
-            let snap = await ModelStorageInspector.inspectAsync(roots: .live, llmChoice: llmChoice)
+            let snap = await ModelStorageInspector.inspectAsync(
+                roots: .live,
+                llmChoice: llmChoice,
+                imageChoice: imageChoice
+            )
             guard !Task.isCancelled, let self else { return }
             self.snapshot = snap
             self.hasLoadedSnapshot = true
+        }
+    }
+
+    /// Clears stale compiled CoreML/ANE caches, incomplete downloads, and unused alternate model weights.
+    func cleanCachesAndUnusedModels(store: AppStore) {
+        guard !isDownloading, !isTrimming else { return }
+        statusError = nil
+        let llmChoice = store.config.localLLMModel.resolved()
+        let imageChoice = store.config.localImageModel
+        isTrimming = true
+
+        Task { [weak self] in
+            let result = await Task.detached(priority: .userInitiated) {
+                ModelStorageInspector.cleanCachesAndUnusedModels(
+                    roots: .live,
+                    activeLLM: llmChoice,
+                    activeImageModel: imageChoice
+                )
+            }.value
+
+            guard let self else { return }
+            self.isTrimming = false
+            if let firstError = result.errors.first {
+                self.statusError = firstError
+            }
+            let updated = await ModelStorageInspector.inspectAsync(
+                roots: .live,
+                llmChoice: llmChoice,
+                imageChoice: imageChoice
+            )
+            self.snapshot = updated
+            self.hasLoadedSnapshot = true
+            NotificationCenter.default.post(name: LocalImageGenerator.modelStatusDidChangeNotification, object: nil)
+            NotificationCenter.default.post(name: Self.storageDidChangeNotification, object: nil)
+            Log.info(
+                "model storage: cleaned caches & unused models — freed \(ModelTierRecommender.formatGB(result.reclaimedBytes)) (\(result.deletedPaths.count) items)"
+            )
         }
     }
 
@@ -786,6 +1076,7 @@ final class ModelStorageManager: ObservableObject {
         downloadStepLabel = "Preparing \(tier.shortName) models…"
 
         let llmChoice = store.config.localLLMModel.resolved()
+        let imageChoice = store.config.localImageModel
         let sink = EnhancementModelStateSink(store: store)
 
         // Kick off Tier 1 meeting models via existing MeetingController helper if missing.
@@ -939,14 +1230,21 @@ final class ModelStorageManager: ObservableObject {
                 self.statusError = failures.first
             }
 
-            let updated = await ModelStorageInspector.inspectAsync(roots: .live, llmChoice: llmChoice)
+            let updated = await ModelStorageInspector.inspectAsync(
+                roots: .live,
+                llmChoice: llmChoice,
+                imageChoice: imageChoice
+            )
             self.snapshot = updated
             self.hasLoadedSnapshot = true
             NotificationCenter.default.post(name: Self.storageDidChangeNotification, object: nil)
         }
     }
 
-    func cancelDownload(llmChoice: LocalLLMModelChoice = .auto) {
+    func cancelDownload(
+        llmChoice: LocalLLMModelChoice = .auto,
+        imageChoice: LocalImageModelChoice = .flux2Klein4B
+    ) {
         downloadTask?.cancel()
         downloadTask = nil
         activeDownloadTier = nil
@@ -957,7 +1255,7 @@ final class ModelStorageManager: ObservableObject {
             await NarrationMusicClient.shared.cancelDownload()
             await LocalImageGenerator.shared.cancelDownload()
             await MainActor.run {
-                self.refresh(llmChoice: llmChoice)
+                self.refresh(llmChoice: llmChoice, imageChoice: imageChoice)
             }
         }
     }
@@ -967,7 +1265,8 @@ final class ModelStorageManager: ObservableObject {
     func trimToTier(_ targetTier: ModelStorageTier, store: AppStore) {
         statusError = nil
         let llmChoice = store.config.localLLMModel.resolved()
-        cancelDownload(llmChoice: llmChoice)
+        let imageChoice = store.config.localImageModel
+        cancelDownload(llmChoice: llmChoice, imageChoice: imageChoice)
         isTrimming = true
 
         Task { [weak self] in
@@ -996,7 +1295,11 @@ final class ModelStorageManager: ObservableObject {
             if let firstError = result.errors.first {
                 self.statusError = firstError
             }
-            let updated = await ModelStorageInspector.inspectAsync(roots: .live, llmChoice: llmChoice)
+            let updated = await ModelStorageInspector.inspectAsync(
+                roots: .live,
+                llmChoice: llmChoice,
+                imageChoice: imageChoice
+            )
             self.snapshot = updated
             self.hasLoadedSnapshot = true
             NotificationCenter.default.post(name: LocalImageGenerator.modelStatusDidChangeNotification, object: nil)

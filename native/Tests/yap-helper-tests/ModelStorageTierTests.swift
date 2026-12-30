@@ -313,4 +313,108 @@ final class ModelStorageTierTests: XCTestCase {
         XCTAssertEqual(decoded.hotkey, "f18")
         XCTAssertFalse(decoded.history)
     }
+
+    // MARK: - 5. Cache, Incomplete Download & Unused Model Sweeper
+
+    func testCacheSweepAndCleanupPreservesActiveModelsAndUserData() throws {
+        let tempBase = FileManager.default.temporaryDirectory
+            .appendingPathComponent("yap-cache-sweep-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempBase) }
+
+        let roots = ModelStorageRoots.custom(baseDirectory: tempBase)
+        let fm = FileManager.default
+
+        func writeFile(_ url: URL, byteCount: Int, ageSeconds: TimeInterval? = nil) throws {
+            try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(repeating: 0xCD, count: byteCount).write(to: url)
+            if let ageSeconds {
+                let targetDate = Date().addingTimeInterval(-ageSeconds)
+                try fm.setAttributes([.modificationDate: targetDate], ofItemAtPath: url.path)
+            }
+        }
+
+        // 1. Compiled CoreML e5bundlecache artifacts
+        let cacheRoot = try XCTUnwrap(roots.compiledCacheRoots.first)
+        let compiledBlob = cacheRoot.appendingPathComponent("bundle-a/model.bnnsir")
+        try writeFile(compiledBlob, byteCount: 12_000)
+
+        // 2. Incomplete downloads: one stale (>2h old) and one fresh (<5m old)
+        let stalePartial = roots.fluidAudioModelsRoot.appendingPathComponent("parakeet-v3.partial")
+        let staleBak = roots.yapModelsRoot.appendingPathComponent("model-bak")
+        let freshPartial = roots.fluidAudioModelsRoot.appendingPathComponent("active-download.partial")
+        try writeFile(stalePartial.appendingPathComponent("chunk.bin"), byteCount: 4_000)
+        try fm.setAttributes([.modificationDate: Date().addingTimeInterval(-7200)], ofItemAtPath: stalePartial.path)
+        try writeFile(staleBak, byteCount: 2_500, ageSeconds: 7200)
+        try writeFile(freshPartial, byteCount: 1_500, ageSeconds: 60)
+
+        // 3. Active & unused models under yap/models
+        let activeImage = roots.yapModelsRoot.appendingPathComponent(
+            LocalImageModelChoice.flux2Klein4B.cacheFolderName + "/weights.safetensors"
+        )
+        let unusedImage = roots.yapModelsRoot.appendingPathComponent(
+            LocalImageModelChoice.zImageTurbo.cacheFolderName + "/weights.safetensors"
+        )
+        let retiredImage = roots.yapModelsRoot.appendingPathComponent("sdxs-dreamshaper-ane/unet.mlmodelc")
+        let activeLLM = roots.yapModelsRoot.appendingPathComponent("mlx/mlx-community/gemma-4-e2b-it-4bit/model.safetensors")
+        let unusedLLM = roots.yapModelsRoot.appendingPathComponent("mlx/mlx-community/gemma-4-e4b-it-4bit/model.safetensors")
+        try writeFile(activeImage, byteCount: 8_000)
+        try writeFile(unusedImage, byteCount: 9_000)
+        try writeFile(retiredImage, byteCount: 3_000)
+        try writeFile(activeLLM, byteCount: 10_000)
+        try writeFile(unusedLLM, byteCount: 11_000)
+
+        // 4. User data alongside models (must NEVER be touched)
+        let userJournal = roots.yapSupportRoot.appendingPathComponent("Meetings/session-keep/transcript.json")
+        try writeFile(userJournal, byteCount: 512)
+
+        // Inspect before cleanup
+        let before = ModelStorageInspector.inspectCacheSweep(
+            roots: roots,
+            activeLLM: .gemma4_e2b,
+            activeImageModel: .flux2Klein4B
+        )
+        XCTAssertEqual(before.compiledCacheBytes, 12_000)
+        XCTAssertEqual(before.incompleteCount, 3)
+        XCTAssertEqual(before.incompleteBytes, 4_000 + 2_500 + 1_500)
+        XCTAssertEqual(before.unusedModelCount, 3)
+        XCTAssertEqual(before.unusedModelBytes, 9_000 + 3_000 + 11_000)
+        XCTAssertEqual(before.totalReclaimableBytes, 12_000 + 8_000 + 23_000)
+
+        // Background stale sweep removes ONLY >1h old incomplete artifacts, keeping the fresh active download
+        let staleResult = ModelStorageInspector.sweepStaleIncompleteDownloads(
+            roots: roots,
+            minAgeSeconds: 3600
+        )
+        XCTAssertTrue(staleResult.errors.isEmpty)
+        XCTAssertEqual(staleResult.reclaimedBytes, 4_000 + 2_500)
+        XCTAssertFalse(fm.fileExists(atPath: stalePartial.path))
+        XCTAssertFalse(fm.fileExists(atPath: staleBak.path))
+        XCTAssertTrue(fm.fileExists(atPath: freshPartial.path))
+
+        // Full user-triggered cleanup clears compiled cache, remaining incomplete download, and unused/retired models
+        let cleaned = ModelStorageInspector.cleanCachesAndUnusedModels(
+            roots: roots,
+            activeLLM: .gemma4_e2b,
+            activeImageModel: .flux2Klein4B
+        )
+        XCTAssertTrue(cleaned.errors.isEmpty)
+        XCTAssertEqual(cleaned.reclaimedBytes, 12_000 + 1_500 + 9_000 + 3_000 + 11_000)
+        XCTAssertFalse(fm.fileExists(atPath: compiledBlob.path))
+        XCTAssertFalse(fm.fileExists(atPath: freshPartial.path))
+        XCTAssertFalse(fm.fileExists(atPath: unusedImage.path))
+        XCTAssertFalse(fm.fileExists(atPath: retiredImage.path))
+        XCTAssertFalse(fm.fileExists(atPath: unusedLLM.path))
+
+        // Active models and user data remain completely intact
+        XCTAssertTrue(fm.fileExists(atPath: activeImage.path))
+        XCTAssertTrue(fm.fileExists(atPath: activeLLM.path))
+        XCTAssertTrue(fm.fileExists(atPath: userJournal.path))
+
+        let after = ModelStorageInspector.inspectCacheSweep(
+            roots: roots,
+            activeLLM: .gemma4_e2b,
+            activeImageModel: .flux2Klein4B
+        )
+        XCTAssertEqual(after.totalReclaimableBytes, 0)
+    }
 }

@@ -57,10 +57,196 @@ struct SpeakerOperation: Codable, Equatable, Sendable {
         var turnIds: [String]
     }
 
+    /// Compact diff of only the speaker & turn fields an operation can change, replacing legacy
+    /// full-transcript snapshots so `speaker-operations.jsonl` stays tiny while preserving exact undo.
+    struct SpeakerPatch: Codable, Equatable, Sendable {
+        struct IndexedSpeaker: Codable, Equatable, Sendable {
+            var index: Int
+            var speaker: MeetingSpeaker
+        }
+
+        struct WordOverlapDiff: Codable, Equatable, Sendable {
+            var index: Int
+            var isOverlap: Bool
+            var overlapWith: [String]?
+        }
+
+        struct SegmentDiff: Codable, Equatable, Sendable {
+            var id: String
+            var speakerId: String
+            var speakerLabel: String
+            var isOverlap: Bool
+            /// Original per-word `speakerId`s when a turn moved speakers or had mixed word speakers.
+            var wordSpeakerIds: [String]?
+            /// Original overlap metadata for words whose overlap changed or was set before the op.
+            var wordOverlaps: [WordOverlapDiff]?
+            var wordCount: Int
+        }
+
+        var speakers: [IndexedSpeaker]
+        var speakerRenames: [String: String]
+        var speakerSuggestions: [String: SpeakerMatchSuggestion]
+        var speakerSuggestionsWasNil: Bool
+        var speakerMatchDecisions: [String: SpeakerMatchDecision]
+        var speakerMatchDecisionsWasNil: Bool
+        var agentSpeakerEdits: [String: AgentSpeakerEdit]
+        var agentSpeakerEditsWasNil: Bool
+        var voiceOptOutSpeakers: [String]?
+        var segments: [SegmentDiff]
+        var metrics: MeetingQualityMetadata?
+
+        /// Captures the exact minimal diff needed to revert `after` back to `before`.
+        static func capture(
+            from before: MeetingTranscriptDocument,
+            to after: MeetingTranscriptDocument,
+            clusterIds: [String]
+        ) -> SpeakerPatch {
+            let touched = Set(clusterIds)
+            let speakers: [IndexedSpeaker] = before.speakers.enumerated().compactMap { idx, spk in
+                touched.contains(spk.id) ? IndexedSpeaker(index: idx, speaker: spk) : nil
+            }
+            var renames: [String: String] = [:]
+            var suggestions: [String: SpeakerMatchSuggestion] = [:]
+            var decisions: [String: SpeakerMatchDecision] = [:]
+            var edits: [String: AgentSpeakerEdit] = [:]
+            for id in clusterIds {
+                if let v = before.speakerRenames[id] { renames[id] = v }
+                if let v = before.speakerSuggestions?[id] { suggestions[id] = v }
+                if let v = before.speakerMatchDecisions?[id] { decisions[id] = v }
+                if let v = before.agentSpeakerEdits?[id] { edits[id] = v }
+            }
+
+            let afterById = Dictionary(after.segments.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+            var segDiffs: [SegmentDiff] = []
+            for seg in before.segments {
+                let now = afterById[seg.id]
+                let speakerChanged = now == nil || now!.speakerId != seg.speakerId || now!.speakerLabel != seg.speakerLabel
+                let segOverlapChanged = now == nil || now!.isOverlap != seg.isOverlap
+                var wordSpeakerChanged = false
+                var wordOverlapDiffs: [WordOverlapDiff] = []
+                if let now, now.words.count == seg.words.count {
+                    for w in seg.words.indices {
+                        if now.words[w].speakerId != seg.words[w].speakerId {
+                            wordSpeakerChanged = true
+                        }
+                        if now.words[w].isOverlap != seg.words[w].isOverlap
+                            || now.words[w].overlapWith != seg.words[w].overlapWith
+                        {
+                            wordOverlapDiffs.append(WordOverlapDiff(
+                                index: w,
+                                isOverlap: seg.words[w].isOverlap,
+                                overlapWith: seg.words[w].overlapWith
+                            ))
+                        }
+                    }
+                } else if !seg.words.isEmpty {
+                    wordSpeakerChanged = true
+                    for w in seg.words.indices where seg.words[w].isOverlap || !(seg.words[w].overlapWith?.isEmpty ?? true) {
+                        wordOverlapDiffs.append(WordOverlapDiff(
+                            index: w,
+                            isOverlap: seg.words[w].isOverlap,
+                            overlapWith: seg.words[w].overlapWith
+                        ))
+                    }
+                }
+                guard speakerChanged || segOverlapChanged || wordSpeakerChanged || !wordOverlapDiffs.isEmpty else {
+                    continue
+                }
+                let wordSpeakers: [String]? = wordSpeakerChanged ? seg.words.map(\.speakerId) : nil
+                segDiffs.append(SegmentDiff(
+                    id: seg.id,
+                    speakerId: seg.speakerId,
+                    speakerLabel: seg.speakerLabel,
+                    isOverlap: seg.isOverlap,
+                    wordSpeakerIds: wordSpeakers,
+                    wordOverlaps: wordOverlapDiffs.isEmpty ? nil : wordOverlapDiffs,
+                    wordCount: seg.words.count
+                ))
+            }
+
+            return SpeakerPatch(
+                speakers: speakers,
+                speakerRenames: renames,
+                speakerSuggestions: suggestions,
+                speakerSuggestionsWasNil: before.speakerSuggestions == nil,
+                speakerMatchDecisions: decisions,
+                speakerMatchDecisionsWasNil: before.speakerMatchDecisions == nil,
+                agentSpeakerEdits: edits,
+                agentSpeakerEditsWasNil: before.agentSpeakerEdits == nil,
+                voiceOptOutSpeakers: before.voiceOptOutSpeakers,
+                segments: segDiffs,
+                metrics: before.metrics
+            )
+        }
+
+        /// Builds a standalone compact patch from a legacy full-transcript `Inverse.transcript`
+        /// without needing the post-operation transcript.
+        static func fromLegacy(
+            earlier: MeetingTranscriptDocument,
+            clusterIds: [String],
+            movedTurns: [MovedTurn]
+        ) -> SpeakerPatch {
+            let touched = Set(clusterIds)
+            let movedIds = Set(movedTurns.map(\.id))
+            let speakers: [IndexedSpeaker] = earlier.speakers.enumerated().compactMap { idx, spk in
+                touched.contains(spk.id) ? IndexedSpeaker(index: idx, speaker: spk) : nil
+            }
+            var renames: [String: String] = [:]
+            var suggestions: [String: SpeakerMatchSuggestion] = [:]
+            var decisions: [String: SpeakerMatchDecision] = [:]
+            var edits: [String: AgentSpeakerEdit] = [:]
+            for id in clusterIds {
+                if let v = earlier.speakerRenames[id] { renames[id] = v }
+                if let v = earlier.speakerSuggestions?[id] { suggestions[id] = v }
+                if let v = earlier.speakerMatchDecisions?[id] { decisions[id] = v }
+                if let v = earlier.agentSpeakerEdits?[id] { edits[id] = v }
+            }
+
+            var segDiffs: [SegmentDiff] = []
+            for seg in earlier.segments {
+                let isMoved = movedIds.contains(seg.id)
+                let isTouched = touched.contains(seg.speakerId)
+                let wordOverlaps: [WordOverlapDiff] = seg.words.enumerated().compactMap { idx, w in
+                    guard w.isOverlap || !(w.overlapWith?.isEmpty ?? true) else { return nil }
+                    return WordOverlapDiff(index: idx, isOverlap: w.isOverlap, overlapWith: w.overlapWith)
+                }
+                let hasOverlap = seg.isOverlap || !wordOverlaps.isEmpty
+                guard isMoved || isTouched || hasOverlap else { continue }
+                let hasMixedWordSpeakers = seg.words.contains { $0.speakerId != seg.speakerId }
+                let wordSpeakers: [String]? = (isMoved || hasMixedWordSpeakers) ? seg.words.map(\.speakerId) : nil
+                segDiffs.append(SegmentDiff(
+                    id: seg.id,
+                    speakerId: seg.speakerId,
+                    speakerLabel: seg.speakerLabel,
+                    isOverlap: seg.isOverlap,
+                    wordSpeakerIds: wordSpeakers,
+                    wordOverlaps: wordOverlaps.isEmpty ? nil : wordOverlaps,
+                    wordCount: seg.words.count
+                ))
+            }
+
+            return SpeakerPatch(
+                speakers: speakers,
+                speakerRenames: renames,
+                speakerSuggestions: suggestions,
+                speakerSuggestionsWasNil: earlier.speakerSuggestions == nil,
+                speakerMatchDecisions: decisions,
+                speakerMatchDecisionsWasNil: earlier.speakerMatchDecisions == nil,
+                agentSpeakerEdits: edits,
+                agentSpeakerEditsWasNil: earlier.agentSpeakerEdits == nil,
+                voiceOptOutSpeakers: earlier.voiceOptOutSpeakers,
+                segments: segDiffs,
+                metrics: earlier.metrics
+            )
+        }
+    }
+
     /// What `undo` needs. It lives in the session's own folder and is deleted, or sealed, with it.
     struct Inverse: Codable, Equatable, Sendable {
-        /// The transcript as it was. Nil when it was not changed (`skip`).
+        /// Legacy full transcript snapshot. New operations leave this nil and store `speakerPatch`.
         var transcript: MeetingTranscriptDocument?
+        /// Compact structured diff of only the speaker and turn fields this operation changed.
+        var speakerPatch: SpeakerPatch?
         /// Voice ID samples a name given by the user added, to be taken out again. Whole, because one
         /// that is recorded again later keeps its id and is no longer this operation's.
         var addedVoices: [SpeakerVoiceprintStore.VoiceSample]?
@@ -72,6 +258,10 @@ struct SpeakerOperation: Codable, Equatable, Sendable {
         var movedTurns: [MovedTurn]?
         /// What the user had called these speakers by hand, as the manifest says it.
         var manualNames: [String: String]?
+
+        var hasTranscriptChange: Bool {
+            transcript != nil || speakerPatch != nil
+        }
     }
 
     /// A sample a Voice ID had before, and where in it.
@@ -167,6 +357,121 @@ enum SpeakerOperationJournal {
     static func standing(_ operations: [SpeakerOperation]) -> [SpeakerOperation] {
         let undone = Set(operations.compactMap(\.undoes))
         return operations.filter { $0.kind != .undo && !undone.contains($0.operationId) }
+    }
+
+    struct CompactionStats: Equatable, Sendable {
+        var sessionsCompacted: Int = 0
+        var bytesBefore: Int64 = 0
+        var bytesAfter: Int64 = 0
+        var bytesSaved: Int64 { max(0, bytesBefore - bytesAfter) }
+    }
+
+    /// Rewrites legacy full-transcript `inverse.transcript` entries in `speaker-operations.jsonl`
+    /// into compact `speakerPatch` diffs and drops `inverse` payloads from already-undone entries.
+    /// Respects Privacy Lock / sealed sessions and skips sessions that are currently locked.
+    @discardableResult
+    static func compact(in dir: URL) -> CompactionStats {
+        guard !AmbientVault.isSessionEncrypted(in: dir),
+              !MeetingStore.isSessionLocked(dir)
+        else { return CompactionStats() }
+        let fileURL = dir.appendingPathComponent(fileName)
+        let fm = FileManager.default
+        guard let attrs = try? fm.attributesOfItem(atPath: fileURL.path),
+              let beforeSize = (attrs[.size] as? NSNumber)?.int64Value,
+              beforeSize > 0
+        else { return CompactionStats() }
+        guard let lock = MeetingStore.acquireSessionLock(in: dir) else { return CompactionStats() }
+        defer { lock.release() }
+        guard !AmbientVault.isSessionEncrypted(in: dir),
+              let folder = try? SessionFolder(dir),
+              let raw = try? folder.read(fileName)
+        else { return CompactionStats() }
+
+        let decoder = JSONDecoder()
+        let lines = raw.split(separator: 0x0A)
+        var ops: [SpeakerOperation?] = []
+        ops.reserveCapacity(lines.count)
+        var undoneIds: Set<String> = []
+        for slice in lines {
+            if let op = try? decoder.decode(SpeakerOperation.self, from: Data(slice)) {
+                ops.append(op)
+                if let u = op.undoes { undoneIds.insert(u) }
+            } else {
+                ops.append(nil)
+            }
+        }
+
+        var needsRewrite = false
+        for op in ops {
+            guard let op else { continue }
+            if op.inverse?.transcript != nil {
+                needsRewrite = true
+                break
+            }
+            if undoneIds.contains(op.operationId), op.inverse != nil {
+                needsRewrite = true
+                break
+            }
+        }
+        guard needsRewrite else { return CompactionStats() }
+
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        var out = Data()
+        out.reserveCapacity(min(raw.count, 65_536))
+        for (idx, rawSlice) in lines.enumerated() {
+            var lineData = Data(rawSlice)
+            if var op = ops[idx] {
+                if undoneIds.contains(op.operationId) {
+                    if op.inverse != nil {
+                        op.inverse = nil
+                        if let encoded = try? encoder.encode(op) { lineData = encoded }
+                    }
+                } else if let earlier = op.inverse?.transcript {
+                    let patch = SpeakerOperation.SpeakerPatch.fromLegacy(
+                        earlier: earlier,
+                        clusterIds: op.clusterIds,
+                        movedTurns: op.inverse?.movedTurns ?? []
+                    )
+                    op.inverse?.speakerPatch = patch
+                    op.inverse?.transcript = nil
+                    if let encoded = try? encoder.encode(op) { lineData = encoded }
+                }
+            }
+            out.append(lineData)
+            out.append(0x0A)
+        }
+
+        guard out.count < raw.count else { return CompactionStats() }
+        do {
+            try folder.write(out, to: fileName)
+            return CompactionStats(
+                sessionsCompacted: 1,
+                bytesBefore: beforeSize,
+                bytesAfter: Int64(out.count)
+            )
+        } catch {
+            return CompactionStats()
+        }
+    }
+
+    /// Compacts legacy speaker-operation journals across all unlocked, unsealed sessions in `root`.
+    @discardableResult
+    static func compactAll(root: URL = MeetingStore.rootDirectory, activeSessionId: String? = nil) -> CompactionStats {
+        let fm = FileManager.default
+        guard let dirs = try? fm.contentsOfDirectory(
+            at: root, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles])
+        else { return CompactionStats() }
+        var total = CompactionStats()
+        for dir in dirs {
+            guard (try? dir.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { continue }
+            if dir.lastPathComponent == activeSessionId { continue }
+            let stats = compact(in: dir)
+            total.sessionsCompacted += stats.sessionsCompacted
+            total.bytesBefore += stats.bytesBefore
+            total.bytesAfter += stats.bytesAfter
+        }
+        return total
     }
 }
 
@@ -596,8 +901,9 @@ struct SpeakerSort {
                 clusterIds: [speaker.id], approval: actor.isAgent ? .pendingApproval : .applied,
                 baseTranscriptHash: found.hash, resultTranscriptHash: "", before: Self.state([speaker.id], in: found.doc),
                 after: [], inverse: .init(
-                    transcript: found.doc, manualNames: MeetingStore.manualSpeakerNames(in: found.dir)), reason: reason)
+                    transcript: nil, manualNames: MeetingStore.manualSpeakerNames(in: found.dir)), reason: reason)
             var voices: [SpeakerVoiceprintStore.Entry]?
+            let finalDoc: MeetingTranscriptDocument
             if actor.isAgent {
                 var doc = found.doc
                 let voice = SpeakerVoiceprintStore.unit(speaker.embedding)
@@ -622,6 +928,7 @@ struct SpeakerSort {
                 }
                 try MeetingStore.saveTranscript(doc, in: found.dir)
                 operation.after = Self.state([speaker.id], in: doc)
+                finalDoc = doc
             } else {
                 if enrollingVoice {
                     voices = try voicesAfterEnrolling(speaker, as: person, in: found, entries: known, operation: &operation)
@@ -649,7 +956,11 @@ struct SpeakerSort {
                     try MeetingStore.saveTranscript(doc, in: found.dir)
                 }
                 operation.after = Self.state([shown], in: doc)
+                finalDoc = doc
             }
+            var savedFinal = finalDoc
+            savedFinal.clearOverlapIfSingleSpeaker()
+            operation.inverse?.speakerPatch = .capture(from: found.doc, to: savedFinal, clusterIds: operation.clusterIds)
             let recorded = try record(operation, in: found)
             // Only now: a voice nobody could take back must never be learned.
             if let voices { try save(voices, over: known) }
@@ -723,7 +1034,7 @@ struct SpeakerSort {
                 clusterIds: [keep, drop], approval: actor.isAgent ? .pendingApproval : .applied,
                 baseTranscriptHash: found.hash, resultTranscriptHash: "",
                 before: Self.state([keep, drop], in: found.doc), after: [], inverse: .init(
-                    transcript: found.doc, manualNames: MeetingStore.manualSpeakerNames(in: found.dir)), reason: reason)
+                    transcript: nil, manualNames: MeetingStore.manualSpeakerNames(in: found.dir)), reason: reason)
             var doc = found.doc
             AmbientSpeakerCleanup.apply([(drop: drop, keep: keep)], to: &doc)
             var edits = doc.agentSpeakerEdits ?? [:]
@@ -740,8 +1051,10 @@ struct SpeakerSort {
                 for i in doc.speakers.indices where doc.speakers[i].id == keep { doc.speakers[i].displayName = name }
             }
             try MeetingStore.saveTranscript(doc, in: found.dir)
+            doc.clearOverlapIfSingleSpeaker()
             operation.after = Self.state([keep], in: doc)
             operation.inverse?.movedTurns = Self.movedTurns(from: found.doc, to: doc)
+            operation.inverse?.speakerPatch = .capture(from: found.doc, to: doc, clusterIds: operation.clusterIds)
             return try record(operation, in: found)
         }
     }
@@ -775,7 +1088,7 @@ struct SpeakerSort {
                 operationId: newOperationId(found), kind: .assignSelf, actor: .user, at: stamp(), sessionId: found.doc.id,
                 clusterIds: [speaker.id], approval: .applied, baseTranscriptHash: found.hash, resultTranscriptHash: "",
                 before: Self.state([speaker.id], in: found.doc), after: [], inverse: .init(
-                    transcript: found.doc, manualNames: MeetingStore.manualSpeakerNames(in: found.dir)))
+                    transcript: nil, manualNames: MeetingStore.manualSpeakerNames(in: found.dir)))
             // Only somebody who has recorded their own voice has a profile it can be added to: a
             // first voice taken from a conversation would open "Only me" to whoever that was.
             let voices = enrollingVoice && name != "You"
@@ -793,7 +1106,9 @@ struct SpeakerSort {
                 doc.voiceOptOutSpeakers = (doc.voiceOptOutSpeakers ?? []).filter { $0 != renamed.survivorId } + [renamed.survivorId]
                 try MeetingStore.saveTranscript(doc, in: found.dir)
             }
+            doc.clearOverlapIfSingleSpeaker()
             operation.after = Self.state([renamed.survivorId], in: doc)
+            operation.inverse?.speakerPatch = .capture(from: found.doc, to: doc, clusterIds: operation.clusterIds)
             let recorded = try record(operation, in: found)
             if let voices { try save(voices, over: known) }
             return recorded
@@ -852,11 +1167,13 @@ struct SpeakerSort {
                 operationId: newOperationId(found), kind: kind, actor: .user, at: stamp(), sessionId: found.doc.id,
                 clusterIds: [speaker.id], approval: .applied, baseTranscriptHash: found.hash, resultTranscriptHash: "",
                 before: Self.state([speaker.id], in: found.doc), after: [], inverse: .init(
-                    transcript: found.doc, manualNames: MeetingStore.manualSpeakerNames(in: found.dir)))
+                    transcript: nil, manualNames: MeetingStore.manualSpeakerNames(in: found.dir)))
             var doc = found.doc
             try change(&doc, speaker, found.dir)
             try MeetingStore.saveTranscript(doc, in: found.dir)
+            doc.clearOverlapIfSingleSpeaker()
             operation.after = Self.state([speaker.id], in: doc)
+            operation.inverse?.speakerPatch = .capture(from: found.doc, to: doc, clusterIds: operation.clusterIds)
             return try record(operation, in: found)
         }
     }
@@ -902,13 +1219,22 @@ struct SpeakerSort {
         if operation.kind == .assignSelf, !inApp {
             throw Failure(.refused, "refused: \"\(operationId)\" said that a voice is the user. That is changed in alo.")
         }
-        if operation.kind != .assignSelf, let earlier = operation.inverse?.transcript,
-           let mine = found.doc.speakers.first(where: { speaker in
-               speaker.isYou && operation.clusterIds.contains(speaker.id)
-                   && earlier.speakers.first { $0.id == speaker.id }?.isYou != true
-           }) {
-            throw Failure(.refused, "refused: \"\(found.doc.resolvedLabel(for: mine.id))\" was confirmed to be the user since. "
-                + "That is changed in alo.")
+        if operation.kind != .assignSelf, operation.inverse?.hasTranscriptChange == true {
+            let earlierIsYou: (String) -> Bool = { id in
+                if let earlier = operation.inverse?.transcript {
+                    return earlier.speakers.first { $0.id == id }?.isYou == true
+                }
+                if let patch = operation.inverse?.speakerPatch {
+                    return patch.speakers.first { $0.speaker.id == id }?.speaker.isYou == true
+                }
+                return false
+            }
+            if let mine = found.doc.speakers.first(where: { speaker in
+                speaker.isYou && operation.clusterIds.contains(speaker.id) && !earlierIsYou(speaker.id)
+            }) {
+                throw Failure(.refused, "refused: \"\(found.doc.resolvedLabel(for: mine.id))\" was confirmed to be the user since. "
+                    + "That is changed in alo.")
+            }
         }
 
         return try changing(found) {
@@ -916,7 +1242,14 @@ struct SpeakerSort {
             let mayTouchOwn = inApp && operation.kind == .assignSelf
             let voices = try operation.inverse.flatMap { try voicesTakingBack($0, includingOwn: mayTouchOwn) }
             var restored = found.doc
-            if let earlier = operation.inverse?.transcript {
+            if let patch = operation.inverse?.speakerPatch {
+                if found.hash == operation.resultTranscriptHash {
+                    Self.applyExact(patch, clusterIds: operation.clusterIds, to: &restored)
+                } else {
+                    try Self.restore(operation, from: patch, in: &restored)
+                }
+                try MeetingStore.saveTranscript(restored, in: dir)
+            } else if let earlier = operation.inverse?.transcript {
                 if found.hash == operation.resultTranscriptHash {
                     restored = earlier
                 } else {
@@ -924,7 +1257,7 @@ struct SpeakerSort {
                 }
                 try MeetingStore.saveTranscript(restored, in: dir)
             }
-            if operation.inverse?.transcript != nil {
+            if operation.inverse?.hasTranscriptChange == true {
                 // The name is no longer something the user said.
                 try Self.settleManualNames(
                     to: operation.inverse?.manualNames ?? [:], ids: operation.clusterIds, in: restored, dir: dir)
@@ -1037,6 +1370,202 @@ struct SpeakerSort {
         }
         if !moved.isEmpty { doc.recountTurns(of: touched) }
         if hadOneSpeaker { doc.metrics.overlapWordRatio = earlier.metrics.overlapWordRatio }
+        doc.metrics.speakerCount = doc.visibleSpeakerCount
+    }
+
+    /// Reverts an untouched transcript back to its exact pre-operation state from a compact patch.
+    private static func applyExact(
+        _ patch: SpeakerOperation.SpeakerPatch,
+        clusterIds: [String],
+        to doc: inout MeetingTranscriptDocument
+    ) {
+        let missing = patch.speakers
+            .filter { entry in !doc.speakers.contains { $0.id == entry.speaker.id } }
+            .sorted { $0.index < $1.index }
+        for entry in patch.speakers {
+            if let existing = doc.speakers.firstIndex(where: { $0.id == entry.speaker.id }) {
+                doc.speakers[existing] = entry.speaker
+            }
+        }
+        for entry in missing {
+            doc.speakers.insert(entry.speaker, at: min(entry.index, doc.speakers.count))
+        }
+
+        for id in clusterIds {
+            doc.speakerRenames[id] = patch.speakerRenames[id]
+        }
+
+        if patch.speakerSuggestionsWasNil {
+            var guesses = doc.speakerSuggestions ?? [:]
+            for id in clusterIds { guesses[id] = patch.speakerSuggestions[id] }
+            doc.speakerSuggestions = guesses.isEmpty ? nil : guesses
+        } else {
+            var guesses = doc.speakerSuggestions ?? [:]
+            for id in clusterIds { guesses[id] = patch.speakerSuggestions[id] }
+            doc.speakerSuggestions = guesses
+        }
+
+        if patch.speakerMatchDecisionsWasNil {
+            var decisions = doc.speakerMatchDecisions ?? [:]
+            for id in clusterIds { decisions[id] = patch.speakerMatchDecisions[id] }
+            doc.speakerMatchDecisions = decisions.isEmpty ? nil : decisions
+        } else {
+            var decisions = doc.speakerMatchDecisions ?? [:]
+            for id in clusterIds { decisions[id] = patch.speakerMatchDecisions[id] }
+            doc.speakerMatchDecisions = decisions
+        }
+
+        if patch.agentSpeakerEditsWasNil {
+            var edits = doc.agentSpeakerEdits ?? [:]
+            for id in clusterIds { edits[id] = patch.agentSpeakerEdits[id] }
+            doc.agentSpeakerEdits = edits.isEmpty ? nil : edits
+        } else {
+            var edits = doc.agentSpeakerEdits ?? [:]
+            for id in clusterIds { edits[id] = patch.agentSpeakerEdits[id] }
+            doc.agentSpeakerEdits = edits
+        }
+
+        doc.voiceOptOutSpeakers = patch.voiceOptOutSpeakers
+
+        let segById = Dictionary(patch.segments.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        for i in doc.segments.indices {
+            guard let diff = segById[doc.segments[i].id] else { continue }
+            doc.segments[i].speakerId = diff.speakerId
+            doc.segments[i].speakerLabel = diff.speakerLabel
+            doc.segments[i].isOverlap = diff.isOverlap
+            if let wordSpeakers = diff.wordSpeakerIds, wordSpeakers.count == doc.segments[i].words.count {
+                for w in doc.segments[i].words.indices {
+                    doc.segments[i].words[w].speakerId = wordSpeakers[w]
+                }
+            }
+            if let wordOverlaps = diff.wordOverlaps {
+                for wo in wordOverlaps where wo.index < doc.segments[i].words.count {
+                    doc.segments[i].words[wo.index].isOverlap = wo.isOverlap
+                    doc.segments[i].words[wo.index].overlapWith = wo.overlapWith
+                }
+            }
+        }
+
+        if let metrics = patch.metrics {
+            doc.metrics = metrics
+        }
+    }
+
+    /// Puts the speakers of `operation` back as `patch` had them, in a transcript that has been
+    /// changed elsewhere since.
+    private static func restore(
+        _ operation: SpeakerOperation, from patch: SpeakerOperation.SpeakerPatch, in doc: inout MeetingTranscriptDocument
+    ) throws {
+        for state in operation.after {
+            guard doc.speakers.contains(where: { $0.id == state.id }), doc.resolvedLabel(for: state.id) == state.label,
+                  isConfirmed(state.id, in: doc) == state.isConfirmed
+            else { throw Failure(.changed, "\"\(state.label)\" was changed since; there is nothing left to undo") }
+        }
+        let moved = Dictionary((operation.inverse?.movedTurns ?? []).map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        let into = Dictionary(moved.values.map { ($0.from, $0.to) }, uniquingKeysWith: { a, _ in a })
+        let touched = Set(operation.clusterIds)
+        let beforeById = Dictionary(patch.segments.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        var movedBack: Set<String> = []
+        let hadOneSpeaker = doc.hasAtMostOneSpeaker
+
+        for i in doc.segments.indices {
+            let turn = doc.segments[i]
+            guard let was = beforeById[turn.id] else { continue }
+            let leftSpeakerId = moved[turn.id]?.to ?? was.speakerId
+            if let move = moved[turn.id], turn.speakerId == move.to {
+                movedBack.insert(turn.id)
+                doc.segments[i].speakerId = move.from
+                let sameWords = turn.words.count == was.wordCount
+                for w in turn.words.indices where turn.words[w].speakerId == move.to {
+                    if sameWords, let origSpeakers = was.wordSpeakerIds, w < origSpeakers.count {
+                        doc.segments[i].words[w].speakerId = origSpeakers[w]
+                    } else {
+                        doc.segments[i].words[w].speakerId = move.from
+                    }
+                }
+            }
+            if turn.words.count == was.wordCount {
+                let overlapByIdx = Dictionary((was.wordOverlaps ?? []).map { ($0.index, $0) }, uniquingKeysWith: { a, _ in a })
+                var leftAnyOverlap = false
+                for w in turn.words.indices {
+                    let origIsOverlap = overlapByIdx[w]?.isOverlap ?? false
+                    let origOverlapWith = overlapByIdx[w]?.overlapWith
+                    let leftOverlapWith: [String]?
+                    let leftIsOverlap: Bool
+                    if origIsOverlap {
+                        let mapped = (origOverlapWith ?? []).compactMap { cid -> String? in
+                            let mappedId = into[cid] ?? cid
+                            return mappedId == leftSpeakerId ? nil : mappedId
+                        }
+                        var dedup: [String] = []
+                        for cid in mapped where !dedup.contains(cid) { dedup.append(cid) }
+                        if origOverlapWith == nil || origOverlapWith?.isEmpty == true {
+                            leftOverlapWith = origOverlapWith
+                            leftIsOverlap = true
+                        } else if dedup.isEmpty {
+                            leftOverlapWith = nil
+                            leftIsOverlap = false
+                        } else {
+                            leftOverlapWith = dedup
+                            leftIsOverlap = true
+                        }
+                    } else {
+                        leftOverlapWith = origOverlapWith
+                        leftIsOverlap = false
+                    }
+                    if leftIsOverlap { leftAnyOverlap = true }
+                    if (turn.words[w].overlapWith == leftOverlapWith && turn.words[w].isOverlap == leftIsOverlap)
+                        || (hadOneSpeaker && !turn.words[w].isOverlap)
+                    {
+                        if overlapByIdx[w] != nil {
+                            doc.segments[i].words[w].overlapWith = origOverlapWith
+                            doc.segments[i].words[w].isOverlap = origIsOverlap
+                        }
+                    }
+                }
+                let leftSegOverlap = was.wordCount > 0 ? leftAnyOverlap : was.isOverlap
+                if turn.isOverlap == leftSegOverlap || hadOneSpeaker {
+                    doc.segments[i].isOverlap = was.isOverlap
+                }
+            }
+        }
+        guard moved.isEmpty || !movedBack.isEmpty else {
+            throw Failure(.changed, "the turns this moved have all been changed since; there is nothing left to undo")
+        }
+
+        let patchSpeakerById = Dictionary(patch.speakers.map { ($0.speaker.id, $0) }, uniquingKeysWith: { a, _ in a })
+        for id in operation.clusterIds {
+            guard let entry = patchSpeakerById[id] else { continue }
+            let speaker = entry.speaker
+            if let now = doc.speakers.firstIndex(where: { $0.id == id }) {
+                doc.speakers[now].displayName = speaker.displayName
+                if operation.kind == .assignSelf || operation.kind == .notAPerson { doc.speakers[now].isYou = speaker.isYou }
+                if speaker.embedding == nil { doc.speakers[now].embedding = nil }
+            } else {
+                var back = speaker
+                if moved.values.contains(where: { $0.from == id && !movedBack.contains($0.id) }) { back.embedding = nil }
+                doc.speakers.insert(back, at: min(entry.index, doc.speakers.count))
+            }
+            doc.speakerRenames[id] = patch.speakerRenames[id]
+            var guesses = doc.speakerSuggestions ?? [:]
+            guesses[id] = patch.speakerSuggestions[id]
+            doc.speakerSuggestions = (patch.speakerSuggestionsWasNil && guesses.isEmpty) ? nil : guesses
+            var decisions = doc.speakerMatchDecisions ?? [:]
+            decisions[id] = patch.speakerMatchDecisions[id]
+            doc.speakerMatchDecisions = (patch.speakerMatchDecisionsWasNil && decisions.isEmpty) ? nil : decisions
+            var edits = doc.agentSpeakerEdits ?? [:]
+            edits[id] = patch.agentSpeakerEdits[id]
+            doc.agentSpeakerEdits = (patch.agentSpeakerEditsWasNil && edits.isEmpty) ? nil : edits
+            let optedOut = patch.voiceOptOutSpeakers?.contains(id) == true
+            let filtered = (doc.voiceOptOutSpeakers ?? []).filter { $0 != id } + (optedOut ? [id] : [])
+            doc.voiceOptOutSpeakers = (patch.voiceOptOutSpeakers == nil && filtered.isEmpty) ? nil : filtered
+        }
+        for i in doc.segments.indices where touched.contains(doc.segments[i].speakerId) && !doc.segments[i].isPeerMuted {
+            let was = beforeById[doc.segments[i].id].flatMap { $0.speakerId == doc.segments[i].speakerId ? $0.speakerLabel : nil }
+            doc.segments[i].speakerLabel = was ?? doc.resolvedLabel(for: doc.segments[i].speakerId)
+        }
+        if !moved.isEmpty { doc.recountTurns(of: touched) }
+        if hadOneSpeaker, let ratio = patch.metrics?.overlapWordRatio { doc.metrics.overlapWordRatio = ratio }
         doc.metrics.speakerCount = doc.visibleSpeakerCount
     }
 

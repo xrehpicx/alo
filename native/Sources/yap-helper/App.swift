@@ -6731,12 +6731,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         let maxAgeDays = config.meetingAudioRetentionDays > 0 ? config.meetingAudioRetentionDays : nil
         let activeId = meetingController.activeSessionID ?? ambientController.snapshot.activeEpisodeId
         DispatchQueue.global(qos: .utility).async { [weak self] in
+            let swept = MeetingRetentionManager.sweepFinalizedArtifacts(activeSessionId: activeId)
+            let staleDownloads = ModelStorageInspector.sweepStaleIncompleteDownloads(roots: .live)
             let evicted = MeetingRetentionManager.enforcePolicy(
                 budgetBytes: budgetBytes,
                 maxAudioAgeDays: maxAgeDays,
                 activeSessionId: activeId)
             DispatchQueue.main.async {
                 self?.store?.reloadMeetings()
+                if swept.bytesReclaimed > 0 {
+                    Log.info(
+                        "meeting housekeeping: reclaimed \(MeetingRetentionManager.formattedBytes(swept.bytesReclaimed)) "
+                            + "(journals=\(swept.journalsCompacted), wavSessions=\(swept.wavSessionsCleaned), liveLogs=\(swept.liveLogsRemoved))"
+                    )
+                }
+                if staleDownloads.reclaimedBytes > 0 {
+                    Log.info(
+                        "model housekeeping: removed \(staleDownloads.deletedPaths.count) stale incomplete download(s) "
+                            + "(\(MeetingRetentionManager.formattedBytes(staleDownloads.reclaimedBytes)))"
+                    )
+                }
                 if evicted > 0 {
                     Log.info("meeting retention: evicted audio from \(evicted) older unpinned session(s)")
                 }

@@ -483,6 +483,7 @@ enum AmbientEpisodeArchiver {
         guard fm.fileExists(atPath: sessionDir.appendingPathComponent("transcript.json").path) else { return true }
         MeetingStorageTier.removeWAVFiles(in: micDir)
         MeetingStorageTier.removeWAVFiles(in: sysDir)
+        try? fm.removeItem(at: sessionDir.appendingPathComponent("live.jsonl"))
         return true
     }
 

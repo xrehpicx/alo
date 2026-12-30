@@ -44,6 +44,9 @@ struct ModelStorageSection: View {
                     ForEach(ModelStorageTier.allCases) { tier in
                         tierCard(tier)
                     }
+                    if snapshot.cacheSweep.totalReclaimableBytes >= 10_000_000 {
+                        cacheSweepCard(snapshot.cacheSweep)
+                    }
                 }
                 .padding(.vertical, 2)
             } else {
@@ -75,13 +78,34 @@ struct ModelStorageSection: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
         .onAppear {
-            storage.refresh(llmChoice: store.config.localLLMModel)
+            storage.refresh(
+                llmChoice: store.config.localLLMModel,
+                imageChoice: store.config.localImageModel
+            )
+        }
+        .onChange(of: store.config.localLLMModel) { _ in
+            storage.refresh(
+                llmChoice: store.config.localLLMModel,
+                imageChoice: store.config.localImageModel
+            )
+        }
+        .onChange(of: store.config.localImageModel) { _ in
+            storage.refresh(
+                llmChoice: store.config.localLLMModel,
+                imageChoice: store.config.localImageModel
+            )
         }
         .onReceive(NotificationCenter.default.publisher(for: LocalImageGenerator.modelStatusDidChangeNotification)) { _ in
-            storage.refresh(llmChoice: store.config.localLLMModel)
+            storage.refresh(
+                llmChoice: store.config.localLLMModel,
+                imageChoice: store.config.localImageModel
+            )
         }
         .onReceive(NotificationCenter.default.publisher(for: ModelStorageManager.storageDidChangeNotification)) { _ in
-            storage.refresh(llmChoice: store.config.localLLMModel)
+            storage.refresh(
+                llmChoice: store.config.localLLMModel,
+                imageChoice: store.config.localImageModel
+            )
         }
         .alert(
             trimAlertTitle,
@@ -377,7 +401,10 @@ struct ModelStorageSection: View {
     ) -> some View {
         if isDownloadingThis {
             Button("Cancel") {
-                storage.cancelDownload(llmChoice: store.config.localLLMModel)
+                storage.cancelDownload(
+                    llmChoice: store.config.localLLMModel,
+                    imageChoice: store.config.localImageModel
+                )
             }
             .buttonStyle(MatteButtonStyle())
             .fixedSize()
@@ -478,6 +505,63 @@ struct ModelStorageSection: View {
                         ?? Surface.wash(scheme)
                 )
             )
+    }
+
+    // MARK: - Reclaimable Caches & Unused Models
+
+    private func cacheSweepCard(_ sweep: ModelCacheSweepSummary) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
+        var parts: [String] = []
+        if sweep.compiledCacheBytes > 0 {
+            parts.append("CoreML cache (\(ModelTierRecommender.formatGB(sweep.compiledCacheBytes)))")
+        }
+        if sweep.unusedModelCount > 0 {
+            let noun = sweep.unusedModelCount == 1 ? "unused model" : "unused models"
+            parts.append("\(sweep.unusedModelCount) \(noun) (\(ModelTierRecommender.formatGB(sweep.unusedModelBytes)))")
+        }
+        if sweep.incompleteCount > 0 {
+            let noun = sweep.incompleteCount == 1 ? "incomplete download" : "incomplete downloads"
+            parts.append("\(sweep.incompleteCount) \(noun) (\(ModelTierRecommender.formatGB(sweep.incompleteBytes)))")
+        }
+        let detail = parts.joined(separator: " · ")
+
+        return HStack(alignment: .center, spacing: 10) {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Image(systemName: "sparkles.rectangle.stack")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                    Text("Caches & Unused Models")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.primary)
+                }
+                if !detail.isEmpty {
+                    Text(detail)
+                        .font(.system(size: 10.5).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if sweep.compiledCacheBytes > 0 {
+                    Text("CoreML caches rebuild automatically when needed. Active models and user data stay untouched.")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.tertiary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            Spacer(minLength: 8)
+
+            Button("Clean · Free \(ModelTierRecommender.formatGB(sweep.totalReclaimableBytes))") {
+                storage.cleanCachesAndUnusedModels(store: store)
+            }
+            .buttonStyle(MatteButtonStyle())
+            .fixedSize()
+            .disabled(storage.isDownloading || storage.isTrimming)
+        }
+        .padding(.horizontal, 11)
+        .padding(.vertical, 9)
+        .background(shape.fill(Surface.control(scheme)))
+        .overlay(shape.strokeBorder(Surface.hairline(scheme), lineWidth: 0.5))
     }
 
     // MARK: - Trim Confirmation Alert
