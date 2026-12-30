@@ -7,6 +7,7 @@
 //   YAP_APP_DIR=/custom/dir node scripts/build-native.mjs
 //   YAP_CODESIGN_IDENTITY="..." node scripts/build-native.mjs
 //   YAP_SKIP_MLX=1 node scripts/build-native.mjs   # skip the MLX helper (llama-server fallback only)
+//   YAP_SKIP_TINYASR=1 node scripts/build-native.mjs # skip building libtinyasr.dylib (TinyASR option unavailable)
 //   YAP_REQUIRE_INTENTS=0|1 node scripts/build-native.mjs   # fail without Shortcuts actions (default: with YAP_REQUIRE_MODELS)
 //   node scripts/build-native.mjs --help       # says this, and builds nothing
 
@@ -59,6 +60,8 @@ const requireIntents = process.env.YAP_REQUIRE_INTENTS
   ? process.env.YAP_REQUIRE_INTENTS === '1' || process.env.YAP_REQUIRE_INTENTS === 'true'
   : requireModels
 const skipMLX = process.env.YAP_SKIP_MLX === '1' || process.env.YAP_SKIP_MLX === 'true'
+const skipTinyASR = process.env.YAP_SKIP_TINYASR === '1' || process.env.YAP_SKIP_TINYASR === 'true'
+const requireTinyASR = process.env.YAP_REQUIRE_TINYASR === '1' || process.env.YAP_REQUIRE_TINYASR === 'true'
 
 const BUNDLE_ID = 'com.yap-dictate.app'
 const EXECUTABLE = 'Yap'
@@ -183,6 +186,109 @@ function buildMLXHelper() {
 }
 const mlxHelper = buildMLXHelper()
 
+// Optional TinyASR native CPU engine (native/tinyasr-lib -> Contents/Frameworks/libtinyasr.dylib).
+// Zero external Rust crates; cached by source hash so Swift-only edits never invoke cargo.
+// Dev builds without cargo warn and skip; the rest of alo builds and runs identically.
+const tinyAsrPackage = path.join(native, 'tinyasr-lib')
+const tinyAsrCache = path.join(homedir(), 'Library', 'Caches', 'yap', 'tinyasr-build')
+const tinyAsrProduct = path.join(tinyAsrCache, 'libtinyasr.dylib')
+
+function tinyAsrSourceHash() {
+  const hash = createHash('sha256')
+  const walk = (relative) => {
+    const absolute = path.join(tinyAsrPackage, relative)
+    const stat = statSync(absolute, { throwIfNoEntry: false })
+    if (!stat) return
+    if (stat.isDirectory()) {
+      for (const entry of readdirSync(absolute).sort()) walk(path.join(relative, entry))
+      return
+    }
+    hash.update(relative)
+    hash.update(readFileSync(absolute))
+  }
+  for (const input of ['Cargo.toml', 'include', 'src']) walk(input)
+  return hash.digest('hex')
+}
+
+function findCargoBinary() {
+  const candidates = [
+    process.env.CARGO,
+    path.join(homedir(), '.cargo', 'bin', 'cargo'),
+    '/opt/homebrew/bin/cargo',
+    '/usr/local/bin/cargo',
+    'cargo',
+  ].filter(Boolean)
+  for (const candidate of candidates) {
+    const probe = spawnSync(candidate, ['--version'], { encoding: 'utf8' })
+    if (probe.status === 0) return candidate
+  }
+  return null
+}
+
+/** Returns the path to the cached arm64 libtinyasr.dylib, or null when unavailable. */
+function buildTinyASRLibrary() {
+  if (skipTinyASR || !existsSync(path.join(tinyAsrPackage, 'Cargo.toml'))) return null
+  const stamp = path.join(tinyAsrCache, '.source-hash')
+  const want = tinyAsrSourceHash()
+  if (existsSync(stamp) && readFileSync(stamp, 'utf8').trim() === want && existsSync(tinyAsrProduct)) {
+    console.log('yap: TinyASR library unchanged; reusing cached libtinyasr.dylib')
+    return tinyAsrProduct
+  }
+  const cargo = findCargoBinary()
+  if (!cargo) {
+    const msg = 'cargo was not found; skipping libtinyasr.dylib (TinyASR model option will be unavailable in this build)'
+    if (requireTinyASR) {
+      console.error(`yap: ${msg}`)
+      process.exit(1)
+    }
+    console.warn(`yap: ${msg}`)
+    return null
+  }
+  console.log('yap: building TinyASR native library (libtinyasr.dylib) with cargo…')
+  const targetDir = path.join(tinyAsrCache, 'target')
+  const cargoEnv = {
+    ...process.env,
+    CARGO_TARGET_DIR: targetDir,
+    // Portable Apple Silicon SIMD (NEON + dotprod/i8mm where supported by rustc target) without host-specific traps.
+    RUSTFLAGS: [process.env.RUSTFLAGS, '-C', 'target-cpu=apple-m1'].filter(Boolean).join(' '),
+    MACOSX_DEPLOYMENT_TARGET: '14.0',
+  }
+  const result = spawnSync(
+    cargo,
+    ['build', '--release', '--target', 'aarch64-apple-darwin', '--features', 'c-api'],
+    { cwd: tinyAsrPackage, stdio: 'inherit', env: cargoEnv },
+  )
+  const built = path.join(targetDir, 'aarch64-apple-darwin', 'release', 'libtinyasr.dylib')
+  if (result.error || result.status !== 0 || !existsSync(built)) {
+    const fallback = spawnSync(
+      cargo,
+      ['build', '--release', '--features', 'c-api'],
+      { cwd: tinyAsrPackage, stdio: 'inherit', env: cargoEnv },
+    )
+    const fallbackBuilt = path.join(targetDir, 'release', 'libtinyasr.dylib')
+    if (fallback.error || fallback.status !== 0 || !existsSync(fallbackBuilt)) {
+      const msg = 'cargo build failed for libtinyasr.dylib'
+      if (requireTinyASR) {
+        console.error(`yap: ${msg}`)
+        process.exit(1)
+      }
+      console.warn(`yap: ${msg}; skipping TinyASR option for this build`)
+      return null
+    }
+    mkdirSync(tinyAsrCache, { recursive: true })
+    cpSync(fallbackBuilt, tinyAsrProduct)
+  } else {
+    mkdirSync(tinyAsrCache, { recursive: true })
+    cpSync(built, tinyAsrProduct)
+  }
+  chmodSync(tinyAsrProduct, 0o755)
+  spawnSync('strip', ['-x', tinyAsrProduct], { encoding: 'utf8' })
+  spawnSync('install_name_tool', ['-id', '@rpath/libtinyasr.dylib', tinyAsrProduct], { encoding: 'utf8' })
+  writeFileSync(stamp, want + '\n')
+  return tinyAsrProduct
+}
+const tinyAsrLibrary = buildTinyASRLibrary()
+
 rmSync(staging, { recursive: true, force: true })
 const contents = path.join(app, 'Contents')
 mkdirSync(path.join(contents, 'MacOS'), { recursive: true })
@@ -257,6 +363,13 @@ if (mlxHelper) {
   for (const bundle of ['mlx-swift_Cmlx.bundle', 'swift-transformers_Hub.bundle']) {
     cpSync(path.join(mlxHelper, bundle), path.join(contents, 'Resources', bundle), { recursive: true })
   }
+}
+
+const tinyAsrDylib = path.join(contents, 'Frameworks', 'libtinyasr.dylib')
+if (tinyAsrLibrary) {
+  mkdirSync(path.dirname(tinyAsrDylib), { recursive: true })
+  cpSync(tinyAsrLibrary, tinyAsrDylib)
+  chmodSync(tinyAsrDylib, 0o755)
 }
 
 writeFileSync(
@@ -422,6 +535,13 @@ function signingIdentity() {
 function sign(identity) {
   const isDeveloperID = identity.startsWith('Developer ID Application')
   // Inside-out: the nested helper first (Hardened Runtime + timestamp, no entitlements needed), then the app.
+  if (existsSync(tinyAsrDylib)) {
+    const dylibArgs = ['--force', '--sign', identity, '--identifier', `${BUNDLE_ID}.tinyasr`]
+    if (identity !== '-' && isDeveloperID) dylibArgs.push('--timestamp')
+    dylibArgs.push(tinyAsrDylib)
+    const dylib = spawnSync('codesign', dylibArgs, { encoding: 'utf8', timeout: 60_000 })
+    if (dylib.status !== 0) return dylib
+  }
   if (existsSync(mlxExecutable)) {
     const helperArgs = ['--force', '--sign', identity, '--identifier', `${BUNDLE_ID}.mlx`]
     if (identity !== '-') {

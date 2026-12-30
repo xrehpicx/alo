@@ -477,7 +477,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             config.model = model.rawValue
         }
         state.model = model.rawValue
-        transcriber = Transcriber(model: model)
+        transcriber = makeTranscriber(for: model)
         speakImageController.transcribeSamples = { [weak self] samples in
             guard let self, let activeTranscriber = self.transcriber else { return nil }
             return try await activeTranscriber.transcribe(samples)
@@ -2103,6 +2103,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
 
         if previous.model != normalized.model, let model = ModelID(rawValue: normalized.model) {
             switchModel(to: model, persist: false)
+        } else if normalized.model == ModelID.tinyasr.rawValue,
+                  previous.tinyAsrLanguage != normalized.tinyAsrLanguage
+        {
+            switchModel(to: .tinyasr, persist: false)
         }
 
         if !previous.usesVocabulary && wantsVocabulary {
@@ -2130,6 +2134,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         refresh()
     }
 
+    private func makeTranscriber(for model: ModelID) -> Transcriber {
+        if model == .tinyasr {
+            return Transcriber(model: model, options: ASROptions(language: config.tinyAsrLanguage))
+        }
+        return Transcriber(model: model)
+    }
+
     private func switchModel(to model: ModelID, persist: Bool = true) {
         if persist {
             config.model = model.rawValue
@@ -2138,7 +2149,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         loadTask?.cancel()
         loadTask = nil
         state.model = model.rawValue
-        transcriber = Transcriber(model: model)
+        transcriber = makeTranscriber(for: model)
         loadModel()
         refresh()
     }

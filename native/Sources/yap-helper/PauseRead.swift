@@ -19,7 +19,7 @@ extension ModelID {
         switch self {
         case .unifiedStreaming, .fluidPro, .fluidMini: return .whileQuiet
         case .v2, .v3, .ultra: return .oncePerPause
-        case .unified, .canary, .lfm3: return nil
+        case .unified, .canary, .lfm3, .tinyasr: return nil
         }
     }
 }

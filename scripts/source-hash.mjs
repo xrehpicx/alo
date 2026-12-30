@@ -21,6 +21,9 @@ const inputs = [
   'native/mlx-llm/Package.swift',
   'native/mlx-llm/Package.resolved',
   'native/mlx-llm/Sources',
+  'native/tinyasr-lib/Cargo.toml',
+  'native/tinyasr-lib/include',
+  'native/tinyasr-lib/src',
 ]
 
 function files(relative) {

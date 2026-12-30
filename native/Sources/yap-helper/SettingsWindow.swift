@@ -7504,10 +7504,49 @@ private struct SettingsView: View {
                     .transition(.opacity.combined(with: .move(edge: .top)))
                 }
             }
+
+            if store.config.model == ModelID.tinyasr.rawValue {
+                tinyAsrLanguageRow
+            }
         } header: {
             Text("Speed & Accuracy")
         } footer: {
             footnote("Models run locally on Apple Silicon. Speed shows warm key-up → paste latency; accuracy comes from alo's multi-accent benchmark & Open ASR. Switching takes effect straight away.")
+        }
+    }
+
+    private var tinyAsrLanguageRow: some View {
+        let code = store.config.tinyAsrLanguage
+        let isAuto = code.lowercased() == TinyASRCatalog.automatic
+        let resolved = isAuto ? nil : TinyASRCatalog.resolve(code)
+        let packReady = TinyASREngine.isCached(language: code)
+        let detail: String = {
+            if isAuto {
+                let count = TinyASREngine.cachedPacks().count
+                return count > 0
+                    ? "Detects automatically across \(count) downloaded pack\(count == 1 ? "" : "s") using tinylid (~4 MB)."
+                    : "Downloads English starter pack + tinylid (~4 MB) on first use."
+            }
+            if let pack = resolved?.pack {
+                return "\(pack.name) · ~\(Int(pack.downloadMB.rounded())) MB" + (packReady ? " · Ready" : " · downloads on select")
+            }
+            return "Downloads the matching ~35 MB pack on first use."
+        }()
+
+        return Picker(selection: Binding(
+            get: { code },
+            set: { next in
+                store.updateConfig { $0.tinyAsrLanguage = next }
+            }
+        )) {
+            Text("Auto-detect (downloaded packs)").tag(TinyASRCatalog.automatic)
+            Divider()
+            ForEach(TinyASRCatalog.pickerOptions) { option in
+                Text(option.displayName).tag(option.code)
+            }
+        } label: {
+            Text("TinyASR language")
+            Text(detail)
         }
     }
 

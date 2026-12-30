@@ -271,6 +271,8 @@ struct Config: Codable, Equatable {
     var paused = false
     var mode = Mode.hold
     var model = ModelID.fluidPro.rawValue
+    /// Spoken language code for the optional TinyASR engine (e.g. "en", "hi", "ja", "ar", or "auto").
+    var tinyAsrLanguage = "en"
     var paste = Paste.auto
     var format = true
     /// Use the on-device MLX language model (see `localLLMModel`) to format and polish dictation
@@ -562,6 +564,7 @@ struct Config: Codable, Equatable {
         paused = decode(Bool.self, forKey: .paused, default: paused)
         mode = decode(Mode.self, forKey: .mode, default: mode)
         model = decode(String.self, forKey: .model, default: model)
+        tinyAsrLanguage = decode(String.self, forKey: .tinyAsrLanguage, default: tinyAsrLanguage)
         paste = decode(Paste.self, forKey: .paste, default: paste)
         format = decode(Bool.self, forKey: .format, default: format)
         localPolish = decode(Bool.self, forKey: .localPolish, default: localPolish)
@@ -826,7 +829,9 @@ struct Config: Codable, Equatable {
 
         let oldPolish = (object["localPolish"] as? Bool) ?? false
         let oldModel = object["model"] as? String
-        let isExperimental = oldModel == ModelID.canary.rawValue || oldModel == ModelID.lfm3.rawValue
+        let isExperimental =
+            oldModel == ModelID.canary.rawValue || oldModel == ModelID.lfm3.rawValue
+            || oldModel == ModelID.tinyasr.rawValue
 
         var switchedPolish = false
         var switchedModel = false

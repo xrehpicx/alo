@@ -45,15 +45,18 @@ func resolveModel(_ arguments: [String], config: Config = Config.load()) -> Mode
 switch arguments.first {
 case "transcribe":
     // transcribe <audio-file> [--model id] [--compute ane|gpu] [--runs n] [--raw] [--vocab "a,b,c"] [--no-learned]
-    //            [--lang <code>] [--translate-to <code>]   (canary-1b-v2 / lfm3-audio-2b)
+    //            [--lang <code>] [--translate-to <code>]   (canary-1b-v2 / lfm3-audio-2b / tinyasr)
     let rest = Array(arguments.dropFirst())
     guard let path = rest.first, !path.hasPrefix("--") else { fail("usage: transcribe <audio-file>") }
     let loadedConfig = Config.load()
     let model = resolveModel(rest, config: loadedConfig)
     let compute = value(of: "--compute", in: rest).flatMap(ComputeUnits.init(rawValue:)) ?? .ane
     let runs = max(1, value(of: "--runs", in: rest).flatMap { Int($0) } ?? 1)
-    let asrOptions: ASROptions
+    var asrOptions: ASROptions
     do { asrOptions = try ASROptions.parse(rest, model: model) } catch { fail(error.localizedDescription) }
+    if model == .tinyasr, asrOptions.language == nil {
+        asrOptions.language = loadedConfig.tinyAsrLanguage
+    }
     runAsync {
         let samples = try AudioConverter().resampleAudioFile(path: path)
         let transcriber = Transcriber(model: model, compute: compute, options: asrOptions)
@@ -869,9 +872,16 @@ case "ambient":
     }
 
 case "download":
-    let model = resolveModel(Array(arguments.dropFirst()))
+    let rest = Array(arguments.dropFirst())
+    let loadedConfig = Config.load()
+    let model = resolveModel(rest, config: loadedConfig)
+    var asrOptions: ASROptions
+    do { asrOptions = try ASROptions.parse(rest, model: model) } catch { fail(error.localizedDescription) }
+    if model == .tinyasr, asrOptions.language == nil {
+        asrOptions.language = loadedConfig.tinyAsrLanguage
+    }
     runAsync {
-        try await Transcriber(model: model).load { message in Log.info(message) }
+        try await Transcriber(model: model, options: asrOptions).load { message in Log.info(message) }
         printJSON(["model": model.rawValue, "ready": true])
     }
 

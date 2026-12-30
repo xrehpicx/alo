@@ -16,18 +16,22 @@ enum ModelID: String, CaseIterable {
     case canary = "canary-1b-v2"
     /// Experimental: Liquid AI LFM3-Audio-2B audio language model. macOS 15+.
     case lfm3 = "lfm3-audio-2b"
+    /// Experimental: Telegram TinyASR (INT4 Zipformer CPU engine, ~35 MB per pack, 75 languages + tinylid auto-detect).
+    case tinyasr = "tinyasr"
 
     static let fluidProDirectory = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Application Support/FluidAudio/Models/fluid-speech-pro-coreml", isDirectory: true)
     static let fluidMiniDirectory = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Application Support/FluidAudio/Models/fluid-speech-mini-coreml", isDirectory: true)
+    static let tinyAsrDirectory = Self.fluidAudioModelsRoot
+        .appendingPathComponent("tinyasr", isDirectory: true)
 
     /// True when this model transcribes live audio chunks while the hotkey is held,
     /// leaving only the trailing audio to flush at key release.
     var isStreaming: Bool { self == .unifiedStreaming }
 
     /// Beta model conversions offered for trying out; never the default.
-    var isExperimental: Bool { self == .canary || self == .lfm3 }
+    var isExperimental: Bool { self == .canary || self == .lfm3 || self == .tinyasr }
 
     /// LFM3-Audio's language model keeps its KV cache in Core ML `MLState`.
     var requiresMacOS15: Bool { self == .lfm3 }
@@ -39,7 +43,7 @@ enum ModelID: String, CaseIterable {
     /// (TDT rescoring, or Canary's `CanaryKeywordBooster`).
     var usesCtcVocabulary: Bool {
         switch self {
-        case .unified, .unifiedStreaming, .lfm3: return false
+        case .unified, .unifiedStreaming, .lfm3, .tinyasr: return false
         case .fluidPro, .v2, .v3, .ultra, .fluidMini, .canary: return true
         }
     }
@@ -67,6 +71,7 @@ enum ModelID: String, CaseIterable {
         case .fluidMini: return "Fluid Speech Mini"
         case .canary: return "Canary 1B v2"
         case .lfm3: return "LFM3-Audio 2B"
+        case .tinyasr: return "TinyASR"
         }
     }
 
@@ -82,6 +87,8 @@ enum ModelID: String, CaseIterable {
         case .canary:
             return "Experimental. NVIDIA Canary-1B-v2: 25 European languages, keyword boosting, --translate-to en ↔ X"
         case .lfm3: return "Experimental. Liquid AI LFM3-Audio-2B audio language model (macOS 15+)"
+        case .tinyasr:
+            return "Experimental. Telegram TinyASR: ~35 MB per language pack on CPU, 75 languages (Hindi, Indic, CJK, Arabic, and more)"
         }
     }
 
@@ -90,6 +97,7 @@ enum ModelID: String, CaseIterable {
         case .v2, .unified, .unifiedStreaming, .fluidMini: return "English"
         case .fluidPro, .v3, .ultra, .canary: return "25 European languages"
         case .lfm3: return "Multilingual"
+        case .tinyasr: return "75 languages"
         }
     }
 
@@ -104,6 +112,7 @@ enum ModelID: String, CaseIterable {
         case .unified: return "~600 MB"
         case .canary: return "~573 MB"
         case .lfm3: return "~2.5 GB"
+        case .tinyasr: return "~35 MB / pack"
         }
     }
 
@@ -136,7 +145,7 @@ enum ModelID: String, CaseIterable {
 
     /// Additional Parakeet models tucked under an expandable "More models" disclosure.
     /// Additional Parakeet models plus experimental engines (badged "Experimental") under "More models".
-    static let otherModels: [ModelID] = [.v2, .ultra, .unified, .v3, .canary, .lfm3]
+    static let otherModels: [ModelID] = [.v2, .ultra, .unified, .v3, .tinyasr, .canary, .lfm3]
 
     var speedProfile: SpeedProfile {
         switch self {
@@ -258,6 +267,19 @@ enum ModelID: String, CaseIterable {
                 sizeTag: "2.5 GB",
                 note: "Liquid AI's audio language model. Needs macOS 15 and a large download; no vocabulary boosting."
             )
+        case .tinyasr:
+            return SpeedProfile(
+                title: "TinyASR",
+                badge: "75 langs",
+                keyUpLatency: "~95 ms",
+                accuracySummary: "Strong non-European · lower English",
+                benchmarkTag: "INT4 CPU · ~35 MB/pack",
+                speedScore: 0.62,
+                accuracyScore: 0.72,
+                languageTag: "75 langs",
+                sizeTag: "~35 MB",
+                note: "Telegram's Apache-2.0 INT4 CPU engine. Best for Hindi, Indic, CJK, Arabic, and 75 languages at ~35 MB per pack; stay on Fluid Speech Pro or Parakeet for English."
+            )
         }
     }
 
@@ -283,6 +305,9 @@ enum ModelID: String, CaseIterable {
     ]
 
     var isCached: Bool {
+        if self == .tinyasr {
+            return TinyASREngine.hasAnyCachedPack()
+        }
         if self == .canary {
             let dir = Self.fluidAudioModelsRoot.appendingPathComponent(Repo.canary1bV2.folderName, isDirectory: true)
             return CanaryModels.modelsExist(at: dir, precision: Self.canaryPrecision)
@@ -325,7 +350,7 @@ enum ModelID: String, CaseIterable {
 
     fileprivate var tdtVersion: AsrModelVersion? {
         switch self {
-        case .fluidPro, .fluidMini, .unified, .unifiedStreaming, .canary, .lfm3: return nil
+        case .fluidPro, .fluidMini, .unified, .unifiedStreaming, .canary, .lfm3, .tinyasr: return nil
         case .v2: return .v2
         case .v3: return .v3
         case .ultra: return .ultra
@@ -362,6 +387,8 @@ actor Transcriber {
     private var canaryBooster: CanaryKeywordBooster?
     /// Experimental LFM3-Audio-2B engine (`LFM3AudioManager`, macOS 15+), held as AnyObject for macOS 14 builds.
     private var lfm3: AnyObject?
+    /// Experimental TinyASR INT4 CPU engine (`libtinyasr.dylib` via dlopen).
+    private var tinyAsr: TinyASREngine?
     private var unified: UnifiedAsrManager?
     /// Live streaming ASR engine (`parakeet-unified-1120ms` [70, 7, 7]): decodes incrementally
     /// while the hotkey is held so `finishStreaming(generation:)` only flushes the remaining tail.
@@ -431,6 +458,10 @@ actor Transcriber {
             #else
                 throw ASROptionsError.requiresAppleSilicon(model)
             #endif
+        } else if model == .tinyasr {
+            let engine = try TinyASREngine()
+            try await engine.prepare(language: options.language, progress: progress)
+            tinyAsr = engine
         } else if model == .unifiedStreaming && Self.labSpeculate {
             if !cached {
                 // Download the required Parakeet Unified streaming bundles via FluidAudio first.
@@ -1011,6 +1042,19 @@ actor Transcriber {
             #else
                 throw ASRError.notInitialized
             #endif
+        } else if let tinyAsr {
+            var contextTerms: [String] = []
+            if let plan {
+                let blocked = plan.classBOnly
+                contextTerms.append(contentsOf: plan.context.terms.filter { !blocked.contains($0.textLowercased) }.map(\.text))
+            }
+            let effectiveLang = options.language ?? self.options.language
+            transcript.text = try await tinyAsr.transcribe(
+                samples: samples,
+                language: effectiveLang,
+                contextTerms: contextTerms
+            )
+            lastInferenceAt = Date()
         } else if let unified {
             transcript.text = try await unified.transcribe(samples)
             lastInferenceAt = Date()
@@ -1107,14 +1151,19 @@ enum ASROptionsError: LocalizedError, Equatable {
         case .missingValue(let flag):
             return "\(flag) needs a value"
         case .unknownLanguage(let code, let model):
-            let known = model == .canary ? CanaryLanguage.allCases.map(\.rawValue).sorted().joined(separator: ", ") : "ISO 639-1 codes or auto"
+            let known: String
+            switch model {
+            case .canary: known = CanaryLanguage.allCases.map(\.rawValue).sorted().joined(separator: ", ")
+            case .tinyasr: known = "75 TinyASR language codes (e.g. en, hi, mr, ur, ja, ko, zh-Hans, ar, ru, es, fr, de) or auto"
+            default: known = "ISO 639-1 codes or auto"
+            }
             return "\(model.rawValue) does not know language \"\(code)\". Available: \(known)"
         case .translationNeedsCanary(let model):
             return "--translate-to needs --model canary-1b-v2 (\(model.rawValue) only transcribes)"
         case .unsupportedTranslation(let source, let target):
             return "canary-1b-v2 translates to or from English only; \(source) → \(target) is not supported"
         case .languageNotSupported(let model):
-            return "--lang applies to canary-1b-v2 and lfm3-audio-2b; \(model.rawValue) detects the language itself"
+            return "--lang applies to canary-1b-v2, lfm3-audio-2b, and tinyasr; \(model.rawValue) detects the language itself"
         case .requiresMacOS15(let model):
             return "\(model.displayName) needs macOS 15 or later. fluid-speech-pro works on macOS 14."
         case .requiresAppleSilicon(let model):
@@ -1157,6 +1206,10 @@ struct ASROptions: Equatable, Sendable {
             _ = try canaryLanguages()
         case .lfm3:
             if let language, language != "auto", lfm3LanguageName == nil {
+                throw ASROptionsError.unknownLanguage(language, model)
+            }
+        case .tinyasr:
+            if let language, !TinyASRCatalog.isSupported(language) {
                 throw ASROptionsError.unknownLanguage(language, model)
             }
         default:

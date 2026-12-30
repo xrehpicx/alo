@@ -36,7 +36,7 @@ struct DictationTranslationPlan: Equatable, Sendable {
                 let transcribing = ASROptions(language: heard.code)
                 if (try? transcribing.validate(for: model)) != nil { plan.recognition = transcribing }
             }
-        case .lfm3:
+        case .lfm3, .tinyasr:
             let hint = ASROptions(language: source?.code ?? automatic)
             if (try? hint.validate(for: model)) != nil { plan.recognition = hint }
         default:
