@@ -3630,9 +3630,8 @@ final class LiveDictationTyper: @unchecked Sendable {
         }
         guard let edit = candidate else {
             guard let observed else { return unavailable }
-            if observed.selection.length != 0 { return failed("selection") }
-            let delta = observed.selection.location - start - alreadyTypedText.utf16.count
-            return failed(delta == 0 ? "content or prefix" : "caret delta=\(delta)")
+            let reason = LiveDraftEdit.mismatchReason(typed: alreadyTypedText, in: observed, start: start, prefix: prefix)
+            return failed("\(reason) src=\(observed.source)")
         }
         func readBack() -> LiveDraftEdit.Field? {
             LiveDraftEdit.Field.read(element, source: edit.original.source)
@@ -3646,7 +3645,7 @@ final class LiveDictationTyper: @unchecked Sendable {
         guard verified() else { return failed("selection readback") }
         guard Inserter.pasteLiveSelection(final, pid: pid, verified: verified) else { return failed("paste") }
         // Retry only reads. Never send a second paste if the editor is slow.
-        for delay: UInt64 in [12, 24, 48, 96, 140, 180] {
+        for delay: UInt64 in [12, 24, 48, 96, 140, 180, 240] {
             try? await Task.sleep(nanoseconds: delay * 1_000_000)
             guard stillActive() else { return failed("focus after paste") }
             let other: LiveDraftEdit.Field.Source = edit.original.source == .value ? .range : .value

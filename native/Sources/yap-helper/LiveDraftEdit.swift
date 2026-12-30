@@ -80,6 +80,64 @@ struct LiveDraftEdit {
         value.replacingOccurrences(of: "\u{00a0}", with: " ")
     }
 
+    /// 1-to-1 single-UTF-16-unit normalizations that macOS/rich editors perform in place
+    /// (NBSP, smart quotes/apostrophes, single-unit line separators) without shifting offsets.
+    /// Never normalizes `\u{fffc}` (attachment placeholders) or multi-unit sequences like `\r\n`.
+    private static func normalizeEditorChars(_ value: String) -> String {
+        value.replacingOccurrences(of: "\u{00a0}", with: " ")
+            .replacingOccurrences(of: "\u{2019}", with: "'")
+            .replacingOccurrences(of: "\u{2018}", with: "'")
+            .replacingOccurrences(of: "\u{201c}", with: "\"")
+            .replacingOccurrences(of: "\u{201d}", with: "\"")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .replacingOccurrences(of: "\u{2028}", with: "\n")
+            .replacingOccurrences(of: "\u{2029}", with: "\n")
+    }
+
+    /// True when `prefix` ends at a sentence boundary where macOS `NSAutomaticCapitalizationEnabled`
+    /// may auto-capitalize the first typed letter (empty field, newline, or `.`/`!`/`?` + whitespace).
+    private static func isSentenceBoundaryPrefix(_ prefix: String) -> Bool {
+        guard !prefix.isEmpty else { return true }
+        if prefix.last == "\n" { return true }
+        let trimmed = prefix.trimmingCharacters(in: CharacterSet(charactersIn: " \t"))
+        guard let last = trimmed.last else { return true }
+        return last == "." || last == "!" || last == "?" || last == "\n"
+    }
+
+    /// True when `actual` matches `expected` verbatim after 1-to-1 editor char normalization, or
+    /// differs only by OS auto-capitalization of a lowercase letter at a true sentence boundary.
+    /// Strictly rejects mid-word (`"filE"`) or mid-sentence (`"Please Ask"`) case edits.
+    private static func matchesOwnedContent(_ actual: String, expected: String, start: Int, prefix: String) -> Bool {
+        let normActual = normalizeEditorChars(actual)
+        let normExpected = normalizeEditorChars(expected)
+        if normActual == normExpected { return true }
+        let aChars = Array(normActual)
+        let eChars = Array(normExpected)
+        guard aChars.count == eChars.count else { return false }
+        let normPrefix = normalizeEditorChars(prefix)
+        for i in aChars.indices where aChars[i] != eChars[i] {
+            guard aChars[i].isUppercase, eChars[i].isLowercase,
+                  aChars[i].lowercased() == String(eChars[i]) else { return false }
+            // Check whether `i` sits at a true sentence boundary.
+            var j = i - 1
+            var sawSpace = false
+            while j >= 0 && (eChars[j] == " " || eChars[j] == "\t") {
+                sawSpace = true
+                j -= 1
+            }
+            if j < 0 {
+                guard start == 0 || isSentenceBoundaryPrefix(normPrefix) else { return false }
+            } else if eChars[j] == "\n" {
+                continue
+            } else if sawSpace && (eChars[j] == "." || eChars[j] == "!" || eChars[j] == "?") {
+                continue
+            } else {
+                return false
+            }
+        }
+        return true
+    }
+
     /// Match only the original insertion point through the current, collapsed caret. An editor
     /// may trim the synthetic trailing space at the very end. Never trim into existing content.
     private static func ownedRange(_ text: String, in field: Field, start: Int, prefix: String) -> Range<String.Index>? {
@@ -96,13 +154,44 @@ struct LiveDraftEdit {
             return nil
         }
         guard let span = Range(NSRange(location: start, length: length), in: field.value),
-              spaces(String(field.value[span])) == spaces(expected) else { return nil }
+              matchesOwnedContent(String(field.value[span]), expected: expected, start: start, prefix: prefix) else {
+            return nil
+        }
         // caretSnapshot removes attachment placeholders from the preceding eight UTF-16 units.
         // Never normalize a placeholder inside the draft or change a selection offset.
         let prefixRange = NSRange(location: max(0, start - prefixLength), length: min(prefixLength, start))
         let preceding = (field.value as NSString).substring(with: prefixRange)
-        guard spaces(preceding).replacingOccurrences(of: "\u{fffc}", with: "").hasSuffix(prefix) else { return nil }
+        let normPreceding = normalizeEditorChars(preceding).replacingOccurrences(of: "\u{fffc}", with: "")
+        let normPrefix = normalizeEditorChars(prefix)
+        guard normPreceding.hasSuffix(normPrefix) else { return nil }
         return span
+    }
+
+    /// Zero-PII diagnostic reason when `ownedRange` rejects a candidate field.
+    static func mismatchReason(typed: String, in field: Field, start: Int, prefix: String) -> String {
+        if field.selection.length != 0 { return "selection" }
+        let caret = field.selection.location
+        let delta = caret - start - typed.utf16.count
+        let trimmedSpaceAtEnd = (caret == field.value.utf16.count && typed.last == " " && delta == -1)
+        if delta != 0 && !trimmedSpaceAtEnd { return "caret delta=\(delta)" }
+        let length = caret - start
+        guard start >= 0, length > 0, caret <= field.value.utf16.count else { return "bounds" }
+        let expected = trimmedSpaceAtEnd ? String(typed.dropLast()) : typed
+        guard let span = Range(NSRange(location: start, length: length), in: field.value) else {
+            return "range(surrogate)"
+        }
+        let actual = String(field.value[span])
+        if !matchesOwnedContent(actual, expected: expected, start: start, prefix: prefix) {
+            if normalizeEditorChars(actual).lowercased() == normalizeEditorChars(expected).lowercased() {
+                return "content:case"
+            }
+            let aUnits = Array(normalizeEditorChars(actual).utf16)
+            let eUnits = Array(normalizeEditorChars(expected).utf16)
+            let firstDiff = zip(aUnits, eUnits).enumerated().first(where: { $0.element.0 != $0.element.1 })?.offset
+                ?? min(aUnits.count, eUnits.count)
+            return "content:diff(at=\(firstDiff)/\(eUnits.count))"
+        }
+        return "prefix(start=\(start),plen=\(prefix.utf16.count))"
     }
 
     static func alreadyFinal(_ final: String, in field: Field, start: Int, prefix: String) -> Bool {
@@ -164,18 +253,23 @@ struct LiveDraftEdit {
         if field.selection.location == end, value == expected { return true }
         if end == expected.utf16.count && expected.last == " " &&
             field.selection.location == end - 1 && value == expected.dropLast() { return true }
-        // Rich editors can expose CRLF or Unicode paragraph separators. Verify
+        // Rich editors can expose CRLF, Unicode paragraph separators, or smart quotes. Verify
         // both sides of the caret independently, keeping every paragraph break.
         func normalized(_ part: String) -> String {
-            part.replacingOccurrences(of: "\r\n", with: "\n")
-                .replacingOccurrences(of: "\r", with: "\n")
-                .replacingOccurrences(of: "\u{2029}", with: "\n")
-                .replacingOccurrences(of: "\u{2028}", with: "\n")
+            Self.normalizeEditorChars(part.replacingOccurrences(of: "\r\n", with: "\n"))
         }
         let observed = value as NSString
         let target = expected as NSString
         let caret = field.selection.location
-        return normalized(observed.substring(to: caret)) == normalized(target.substring(to: end)) &&
-            normalized(observed.substring(from: caret)) == normalized(target.substring(from: end))
+        let obsBefore = normalized(observed.substring(to: caret))
+        let obsAfter = normalized(observed.substring(from: caret))
+        let tgtBefore = normalized(target.substring(to: end))
+        let tgtAfter = normalized(target.substring(from: end))
+        if obsBefore == tgtBefore && obsAfter == tgtAfter { return true }
+        // Also accept trimmed trailing space at field end after newline/quote normalization.
+        if end == expected.utf16.count && expected.last == " " && obsAfter.isEmpty && tgtAfter.isEmpty {
+            return obsBefore == String(tgtBefore.dropLast())
+        }
+        return false
     }
 }

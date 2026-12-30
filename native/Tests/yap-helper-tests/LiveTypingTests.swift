@@ -1868,6 +1868,58 @@ extension LiveTypingTests {
         XCTAssertNil(edit("fil"))
     }
 
+    func testOwnedRangeAcceptsSmartQuotesNewlinesAndSentenceStartAutoCapOnly() throws {
+        // Smart apostrophe / quotes (1-to-1 UTF-16) and sentence-start auto-capitalization pass.
+        let prefix = "Done. "
+        let start = prefix.utf16.count
+        let typed = "it can't \"fail\" here "
+        let onScreen = "It can\u{2019}t \u{201c}fail\u{201d} here "
+        let final = "It can't \"fail\" here."
+        let caret = NSRange(location: start + onScreen.utf16.count, length: 0)
+        let edit = try XCTUnwrap(LiveDraftEdit(
+            field: .init(value: prefix + onScreen, selection: caret),
+            start: start, prefix: prefix, typed: typed, final: final
+        ))
+        XCTAssertEqual(edit.range, NSRange(location: start, length: onScreen.utf16.count))
+        // Landed accepts smart quotes + CRLF + trimmed trailing space at field end.
+        let finalWithTrailing = "Line one.\n\nIt can't fail. "
+        let editMulti = try XCTUnwrap(LiveDraftEdit(
+            field: .init(value: prefix + onScreen, selection: caret),
+            start: start, prefix: prefix, typed: typed, final: finalWithTrailing
+        ))
+        let landedRich = prefix + "Line one.\r\n\r\nIt can\u{2019}t fail."
+        XCTAssertTrue(editMulti.landed(.init(
+            value: landedRich,
+            selection: NSRange(location: landedRich.utf16.count, length: 0)
+        )))
+
+        // Mid-sentence auto-cap (no sentence boundary before caret) MUST fail closed.
+        let midPrefix = "continuing "
+        let midStart = midPrefix.utf16.count
+        let midTyped = "because it works "
+        let midScreen = "Because it works "
+        let midField = LiveDraftEdit.Field(
+            value: midPrefix + midScreen,
+            selection: NSRange(location: midStart + midScreen.utf16.count, length: 0)
+        )
+        XCTAssertNil(LiveDraftEdit(field: midField, start: midStart, prefix: midPrefix, typed: midTyped, final: "because it works."))
+        XCTAssertEqual(
+            LiveDraftEdit.mismatchReason(typed: midTyped, in: midField, start: midStart, prefix: midPrefix),
+            "content:case"
+        )
+
+        // Prefix mismatch is distinguished from content mismatch with zero PII.
+        let wrongPrefixField = LiveDraftEdit.Field(
+            value: "Other " + typed,
+            selection: NSRange(location: start + typed.utf16.count, length: 0)
+        )
+        XCTAssertNil(LiveDraftEdit(field: wrongPrefixField, start: start, prefix: prefix, typed: typed, final: final))
+        XCTAssertTrue(
+            LiveDraftEdit.mismatchReason(typed: typed, in: wrongPrefixField, start: start, prefix: prefix)
+                .hasPrefix("prefix(")
+        )
+    }
+
     func testLongLiveDraftOwnershipAndReadback() throws {
         let prefix = "🍎 Existing "
         let typed = String(repeating: "We should review the draft today. ", count: 13) + "blue cot "
