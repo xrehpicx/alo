@@ -2,40 +2,26 @@ import Foundation
 
 /// What a long press on a key offers on the US English deck.
 public enum YapKeyAlternates {
-    /// Accents, digits, currencies, punctuation and quotes, keyed by the character the key
-    /// types. The base character is not listed here; `alternates(for:)` puts it first, so a
+    /// Accents, currencies, punctuation and quotes, keyed by the character the key types.
+    /// The base character is not listed here; `alternates(for:symbol:)` puts it first, so a
     /// key that is only held a little long still types its own letter.
     ///
-    /// Every letter offers something. The top row has the digit that is over it on a number
-    /// row, after a letter's accents, except on `e` and `o`: their accents already take up
-    /// the whole width of an iPhone, and a cell more would push the letter off its own key.
+    /// A letter's digit or mark is not listed either: it is the one printed in the key's
+    /// corner, `YapKeyboardAlphaLayout.flickSymbol(for:)`, which goes by where the key is
+    /// and not by its letter. `a`, `e` and `o` give up one rare accent each for it: nine cells
+    /// is all an iPhone has room for over them.
     public static let usEnglish: [String: [String]] = [
-        "a": ["à", "á", "â", "ä", "æ", "ã", "å", "ā"],
+        "a": ["à", "á", "â", "ä", "æ", "ã", "å"],
         "c": ["ç", "ć", "č"],
-        "e": ["è", "é", "ê", "ë", "ē", "ė", "ę"],
-        "i": ["î", "ï", "í", "ī", "į", "ì", "8"],
+        "e": ["è", "é", "ê", "ë", "ē", "ę"],
+        "i": ["î", "ï", "í", "ī", "į", "ì"],
         "l": ["ł"],
         "n": ["ñ", "ń"],
-        "o": ["ô", "ö", "ò", "ó", "œ", "ø", "ō", "õ"],
+        "o": ["ô", "ö", "ò", "ó", "œ", "ø", "õ"],
         "s": ["ß", "ś", "š"],
-        "u": ["û", "ü", "ù", "ú", "ū", "7"],
-        "y": ["ÿ", "6"],
+        "u": ["û", "ü", "ù", "ú", "ū"],
+        "y": ["ÿ"],
         "z": ["ž", "ź", "ż"],
-        "q": ["1"],
-        "w": ["2"],
-        "r": ["4"],
-        "t": ["5"],
-        "p": ["0"],
-        "d": ["$"],
-        "f": ["&"],
-        "g": ["-"],
-        "h": ["+"],
-        "j": ["("],
-        "k": [")"],
-        "x": ["*"],
-        "v": [":"],
-        "b": [";"],
-        "m": ["?"],
         "0": ["°"],
         "-": ["–", "—", "•"],
         "/": ["\\"],
@@ -60,10 +46,17 @@ public enum YapKeyAlternates {
 
     /// The long-press row for a key typing `output`, base character first. Empty when the
     /// key offers nothing.
-    public static func alternates(for output: String) -> [String] {
+    ///
+    /// - Parameter symbol: the digit or mark printed in a letter key's corner. It comes
+    ///   straight after the base, nearest the finger, so what the key shows is what a long
+    ///   press offers.
+    public static func alternates(for output: String, symbol: String? = nil) -> [String] {
         if output == ".com" { return domains }
-        guard let extras = usEnglish[output] else { return [] }
-        return [output] + extras
+        var extras = usEnglish[output] ?? []
+        if let symbol, !symbol.isEmpty, symbol != output, !extras.contains(symbol) {
+            extras.insert(symbol, at: 0)
+        }
+        return extras.isEmpty ? [] : [output] + extras
     }
 
     /// The row for the `.` beside `@` in an email field: the dot, then the domains.

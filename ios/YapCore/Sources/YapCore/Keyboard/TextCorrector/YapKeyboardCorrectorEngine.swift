@@ -804,6 +804,11 @@ public struct YapKeyboardCorrectorEngine {
     /// Word-replacement suggestions for a single selected word (preserving any leading or
     /// trailing whitespace and outer punctuation). Returns `.empty` for multi-word selections
     /// or non-word spans.
+    ///
+    /// The selected word itself is on the left, in quotes, to keep it as it is; the two likeliest
+    /// replacements are beside it. A misspelling's corrections come first, then the words that
+    /// usually stand where it does ("should" after "it": "would", "could"), then longer forms
+    /// of it, then other casings.
     public func selectionBarState(for selected: String, in context: YapCorrectorContext) -> YapQuickTypeBarState {
         guard context.policy.allowsPredictions, !selected.isEmpty, selected.count <= 256,
               let span = Self.splitSelectedWord(selected)
@@ -847,6 +852,32 @@ public struct YapKeyboardCorrectorEngine {
             }
         }
 
+        // Words that could stand in its place: one it is often swapped or confused with, and
+        // what usually comes where it is. Those that fit here, and look like it, first.
+        if replacements.count < 3 {
+            let fits = context.policy.allowsNextWordPrediction
+                ? wordsThatFit(after: context.contextBefore + span.leading).filter { Self.normalized($0) != key }
+                : []
+            let fitKeys = fits.map(Self.normalized)
+            func likeness(_ word: String) -> Double {
+                YapKeyboardEditDistance.cost(typed: key, candidate: Self.normalized(word))
+            }
+            let swaps = (Self.swapGroups[key] ?? []).enumerated().sorted { first, second in
+                let a = fitKeys.firstIndex(of: first.element), b = fitKeys.firstIndex(of: second.element)
+                if (a != nil) != (b != nil) { return a != nil }
+                if let a, let b, a != b { return a < b }
+                let (x, y) = (likeness(first.element), likeness(second.element))
+                return x == y ? first.offset < second.offset : x < y
+            }.map(\.element)
+            for word in swaps { add(shaped(word)) }
+            let alike = fits.enumerated().sorted { first, second in
+                let (x, y) = (likeness(first.element), likeness(second.element))
+                let (nearX, nearY) = (x <= 2, y <= 2)
+                return nearX == nearY ? first.offset < second.offset : nearX
+            }.map(\.element)
+            for word in alike { add(shaped(word)) }
+        }
+
         if replacements.count < 3, text.count >= 2 {
             let own = personalModel?.completions(for: text) ?? []
             var completions = (own + spellChecker.completions(forPartialWord: text, language: language))
@@ -886,16 +917,49 @@ public struct YapKeyboardCorrectorEngine {
             add(emoji.text)
         }
 
-        switch replacements.count {
-        case 0:
-            return .empty
-        case 1:
-            return YapQuickTypeBarState(primary: replacements[0])
-        case 2:
-            return YapQuickTypeBarState(primary: replacements[0], secondary: replacements[1])
-        default:
-            return YapQuickTypeBarState(verbatim: replacements[1], primary: replacements[0], secondary: replacements[2])
+        guard !replacements.isEmpty else { return .empty }
+        // Tapping it leaves the word as it is and puts the cursor after it.
+        let keep = YapQuickTypeCandidate(
+            text: selected, displayText: "“\(text)”", kind: .selectionReplacement, willAutoApply: false
+        )
+        return YapQuickTypeBarState(
+            verbatim: keep,
+            primary: replacements[0],
+            secondary: replacements.count > 1 ? replacements[1] : nil
+        )
+    }
+
+    /// Words that stand in for one another, or are mixed up with one another: each maps to
+    /// the others of its groups, in the order written.
+    static let swapGroups: [String: [String]] = {
+        let groups: [[String]] = [
+            ["can", "could", "will", "would", "shall", "should", "may", "might", "must"],
+            ["is", "was", "are", "were"],
+            ["there", "their", "they're"], ["your", "you're"], ["its", "it's"], ["then", "than"],
+            ["to", "too"], ["were", "where", "we're"], ["whose", "who's"], ["affect", "effect"],
+            ["lose", "loose"], ["accept", "except"], ["weather", "whether"], ["quiet", "quite"],
+            ["a", "an", "the"], ["this", "that", "these", "those"], ["in", "on", "at"]
+        ]
+        var map: [String: [String]] = [:]
+        for group in groups {
+            for word in group {
+                for other in group where other != word && !(map[word] ?? []).contains(other) {
+                    map[word, default: []].append(other)
+                }
+            }
         }
+        return map
+    }()
+
+    /// The words that usually come after the word before `text`: the user's own first, then
+    /// what people in general write. Empty where nothing is known of the word before, so a
+    /// selected word is never offered the general fallback ("the", "I") in its place.
+    private func wordsThatFit(after text: String) -> [String] {
+        let trimmed = String(text.reversed().drop(while: YapTextClass.isInlineSpace).reversed())
+        guard let token = Self.trailingToken(in: trimmed) else { return [] }
+        let general = YapNextWordTable.predictions(after: token.text)
+        let own = personalModel?.nextWords(after: token.text, beforePrevious: Self.wordBefore(token)) ?? []
+        return own + general.filter { word in !own.contains { $0.lowercased() == word.lowercased() } }
     }
 
     /// Splits a single selected word into outer whitespace/punctuation and the core word.

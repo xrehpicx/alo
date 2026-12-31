@@ -1451,7 +1451,8 @@ public final class YapTypingSessionCoordinator {
             typedRun.forget()
             shadowEngine.invalidateTransientRecords()
             punctuation.noteUnrelatedAction()
-            corrector.noteAccepted(candidate.displayText)
+            // The selected word kept as it was is no suggestion taken.
+            if candidate.text != selected { corrector.noteAccepted(candidate.displayText) }
             return finish([.suggestionAccepted])
         }
 
