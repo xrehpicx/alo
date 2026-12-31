@@ -322,6 +322,7 @@ final class YapKeyboardSettingsRetryTests: XCTestCase {
         let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: coder.encode(base)) as? [String: Any])
         let others: [String: Any] = [
             "speechEngine": YapSpeechEngine.appleOnDevice.rawValue,
+            "tinyAsrLanguage": "hi",
             "defaultCatchUpWindow": YapCatchUpWindow.fifteenMinutes.rawValue,
             "macCompanionHost": "new.example.ts.net", "macCompanionPort": 50_000, "bridgeKeepWarmMinutes": 15,
             "modelTier": try XCTUnwrap(YapModelTier.allCases.first { $0 != base.modelTier }).rawValue,

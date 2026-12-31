@@ -397,6 +397,7 @@ public final class YapKeyboardDrawerModel: ObservableObject {
             for change in model.changedWhileReading ?? [] { change(&model.recents, &model.favourites) }
             model.changedWhileReading = nil
             let wasEmpty = model.emojiShelf.emoji.isEmpty && model.recentStickers.isEmpty
+            let wasOwn = model.emojiShelf.isOwn && !wasEmpty
             if model.open == .emoji, !model.isPrivacyLocked, model.hasStorage {
                 model.stickers = kept.2
                 model.restockRecentStickers()
@@ -404,7 +405,7 @@ public final class YapKeyboardDrawerModel: ObservableObject {
                 if !model.recentStickers.isEmpty { model.recentStickers = [] }
             }
             model.expectsOwnEmoji = model.hasOwnRecents
-            if model.open == .emoji { model.showOwnEmoji(wasEmpty: wasEmpty) }
+            if model.open == .emoji { model.showOwnEmoji(wasEmpty: wasEmpty, wasOwn: wasOwn) }
             if let query = model.searchQuery { model.search(for: query) }
         }
     }
@@ -545,13 +546,14 @@ public final class YapKeyboardDrawerModel: ObservableObject {
         }
     }
 
-    private func showOwnEmoji(wasEmpty: Bool? = nil) {
+    private func showOwnEmoji(wasEmpty: Bool? = nil, wasOwn: Bool? = nil) {
         let priorEmpty = wasEmpty ?? (emojiShelf.emoji.isEmpty && recentStickers.isEmpty)
+        let priorOwn = wasOwn ?? (emojiShelf.isOwn && !priorEmpty)
         restock()
         let first = YapEmojiCategory.recents
         guard !hasChosenCategory else { return }
         let hasNow = !emojiShelf.emoji.isEmpty || !recentStickers.isEmpty
-        if emojiCategory != first || (first == .recents && priorEmpty && hasNow) {
+        if emojiCategory != first || (first == .recents && hasNow && (priorEmpty || (!priorOwn && emojiShelf.isOwn))) {
             emojiCategory = first
             emojiJump += 1
         }

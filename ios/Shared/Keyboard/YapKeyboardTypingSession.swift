@@ -355,6 +355,7 @@ public final class YapKeyboardTypingSession: ObservableObject {
             guard recentWriting.isPrivacyLocked != newValue || wasAwaited else { return }
             if newValue {
                 // Before anything is forgotten: the mark comes off the words in the field.
+                cancelSelectionLook()
                 leaveInk()
                 dropLexicons()
             }
@@ -416,6 +417,7 @@ public final class YapKeyboardTypingSession: ObservableObject {
     /// The drawers are not told: they read the lock themselves each time.
     public func awaitPrivacyLock() {
         awaitsPrivacyLock = true
+        cancelSelectionLook()
         macDraft.setPrivacyLocked(true)
         incoming.setPrivacyLocked(true, isKnown: false)
         followUps.setPrivacyLocked(true, isKnown: false)
@@ -2017,7 +2019,9 @@ public final class YapKeyboardTypingSession: ObservableObject {
         }
         if followUps.isOpen { followUps.looked(coordinator.hostLook) }
         // Moved in the app, not by a key of the keyboard's: the shadow had to start again.
-        if !documentChanged, result.reconcile == .rebuiltFromHost || result.reconcile == .unobservable {
+        if documentChanged {
+            cancelSelectionLook()
+        } else if result.reconcile == .rebuiltFromHost || result.reconcile == .unobservable {
             lookForSelection(after: Self.selectionLookDelays)
         }
         if documentChanged { silent.forget() }
@@ -2105,7 +2109,8 @@ public final class YapKeyboardTypingSession: ObservableObject {
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.selectionLookWorkItem = nil
-            guard self.coordinator.selectedText == nil, !self.isPrivacyLocked, !self.isTypingElsewhere else { return }
+            guard self.coordinator.selectedText == nil, !self.isPrivacyLocked, !self.isTypingElsewhere,
+                  self.coordinator.policy.allowsPredictions else { return }
             let now = Self.now()
             self.finish(self.coordinator.handleHostCallback(now: now), now: now, isLocalEdit: false)
             self.studio.hostDidChange()
