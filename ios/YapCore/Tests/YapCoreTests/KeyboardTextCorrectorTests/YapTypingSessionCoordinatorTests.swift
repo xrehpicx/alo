@@ -2207,6 +2207,24 @@ final class YapTypingSessionCoordinatorTests: XCTestCase {
         XCTAssertTrue(replaced.events.contains(.suggestionAccepted))
     }
 
+    func testTheSelectedWordCanBeKeptOrSwappedForOneThatFits() throws {
+        let keeping = TypingHarness(text: "it should give")
+        keeping.memory.moveCursor(toGraphemeOffset: 3)
+        keeping.memory.selectForward(graphemes: 6)
+        let bar = try XCTUnwrap(keeping.hostCallback().quickType)
+        XCTAssertEqual(bar.verbatim?.displayText, "“should”")
+        XCTAssertEqual(bar.primary?.text, "would")
+        _ = keeping.coordinator.handleSuggestionTap(try XCTUnwrap(bar.verbatim), now: keeping.now + 0.2)
+        XCTAssertEqual(keeping.text, "it should give", "kept as it was")
+
+        let swapping = TypingHarness(text: "it should give")
+        swapping.memory.moveCursor(toGraphemeOffset: 3)
+        swapping.memory.selectForward(graphemes: 6)
+        let primary = try XCTUnwrap(swapping.hostCallback().quickType?.primary)
+        _ = swapping.coordinator.handleSuggestionTap(primary, now: swapping.now + 0.2)
+        XCTAssertEqual(swapping.text, "it would give")
+    }
+
     func testRestrictedFieldNeverExposesSelectedTextOrSelectionSuggestions() {
         let h = TypingHarness(text: "see teh", traits: YapTextFieldTraits(isSecureTextEntry: true))
         h.memory.moveCursor(toGraphemeOffset: 4)

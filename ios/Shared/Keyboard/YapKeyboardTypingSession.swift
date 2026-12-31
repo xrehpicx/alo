@@ -440,6 +440,10 @@ public final class YapKeyboardTypingSession: ObservableObject {
     /// Give iOS XPC `UITextDocumentProxy` a real window (~35 ms per retry) to echo a recent
     /// insert before a deferred Backspace gives up — `DispatchQueue.main.async` fires in <1 ms.
     private static let reconcileRetryDelay: TimeInterval = 0.035
+    /// Looks at the selection again after the cursor was moved in the app: some apps say the
+    /// cursor moved before the text selected there can be read.
+    private var selectionLookWorkItem: DispatchWorkItem?
+    private static let selectionLookDelays: [TimeInterval] = [0.15, 0.5]
     /// What the deck last measured, waiting for the turn of the run loop it is published on.
     private var pendingSurface: (barHeight: CGFloat, width: CGFloat)?
     private var surfacePublishScheduled = false
@@ -1663,6 +1667,7 @@ public final class YapKeyboardTypingSession: ObservableObject {
         leaveInk()
         endTypingElsewhere()
         cancelReconcileRetry()
+        cancelSelectionLook()
         newestGeneration.invalidate()
         requestedGeneration = nil
         displayedGeneration = nil
@@ -2011,6 +2016,10 @@ public final class YapKeyboardTypingSession: ObservableObject {
             result = coordinator.handleHostCallback(now: now)
         }
         if followUps.isOpen { followUps.looked(coordinator.hostLook) }
+        // Moved in the app, not by a key of the keyboard's: the shadow had to start again.
+        if !documentChanged, result.reconcile == .rebuiltFromHost || result.reconcile == .unobservable {
+            lookForSelection(after: Self.selectionLookDelays)
+        }
         if documentChanged { silent.forget() }
         if fieldChanged || documentChanged {
             silent.gateMayHaveChanged()
@@ -2050,6 +2059,7 @@ public final class YapKeyboardTypingSession: ObservableObject {
         } else if !isLocalEdit {
             cancelReconcileRetry()
         }
+        if isLocalEdit { cancelSelectionLook() }
         if coordinator.ink.isTidying { checkInk(in: 0.12) }
         return result
     }
@@ -2084,6 +2094,30 @@ public final class YapKeyboardTypingSession: ObservableObject {
     private func cancelReconcileRetry() {
         reconcileRetryWorkItem?.cancel()
         reconcileRetryWorkItem = nil
+    }
+
+    /// Asks the host again, after each of `delays`, until text is seen to be selected. One
+    /// read each time, off the touch path, and none once a key is typed.
+    private func lookForSelection(after delays: [TimeInterval]) {
+        cancelSelectionLook()
+        guard let delay = delays.first, coordinator.selectedText == nil, !isPrivacyLocked, !isTypingElsewhere,
+              coordinator.policy.allowsPredictions else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.selectionLookWorkItem = nil
+            guard self.coordinator.selectedText == nil, !self.isPrivacyLocked, !self.isTypingElsewhere else { return }
+            let now = Self.now()
+            self.finish(self.coordinator.handleHostCallback(now: now), now: now, isLocalEdit: false)
+            self.studio.hostDidChange()
+            self.lookForSelection(after: Array(delays.dropFirst()).map { $0 - delay })
+        }
+        selectionLookWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func cancelSelectionLook() {
+        selectionLookWorkItem?.cancel()
+        selectionLookWorkItem = nil
     }
 
     /// Asks the serial queue for the bar that goes with the text as it is now.

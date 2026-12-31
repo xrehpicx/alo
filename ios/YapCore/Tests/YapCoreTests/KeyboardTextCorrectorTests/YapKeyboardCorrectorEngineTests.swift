@@ -673,10 +673,37 @@ final class YapKeyboardCorrectorEngineTests: XCTestCase {
         let bar = engine.barState(in: YapCorrectorContext(contextBefore: "", selectedText: "hello"))
         XCTAssertTrue(bar.isSelectionSuggestions)
         let candidates = bar.slots.compactMap { $0 }
-        let texts = candidates.map(\.text)
-        XCTAssertFalse(texts.contains("hello"), "should not suggest replacing a word with itself")
-        XCTAssertTrue(texts.contains("Hello") || texts.contains("hellos"), "offers alternate casing or completions: \(texts)")
+        let replacements = [bar.primary, bar.secondary].compactMap { $0?.text }
+        XCTAssertFalse(replacements.contains("hello"), "should not suggest replacing a word with itself")
+        XCTAssertTrue(replacements.contains("Hello") || replacements.contains("hellos"), "offers alternate casing or completions: \(replacements)")
         XCTAssertTrue(candidates.allSatisfy { $0.kind == .selectionReplacement && !$0.willAutoApply })
+    }
+
+    func testASelectedWordIsShownWithTheLikeliestWordsForItsPlace() {
+        let engine = makeEngine()
+        let bar = engine.barState(in: YapCorrectorContext(contextBefore: "Also when I select a text it ", selectedText: "should"))
+        // The word itself, to keep it, then what fits after "it" and looks like it.
+        XCTAssertEqual(bar.verbatim?.displayText, "“should”")
+        XCTAssertEqual(bar.verbatim?.text, "should")
+        XCTAssertEqual(bar.primary?.text, "would")
+        XCTAssertEqual(bar.secondary?.text, "could")
+
+        // A capital stays a capital.
+        let capital = engine.barState(in: YapCorrectorContext(contextBefore: "It ", selectedText: "Should"))
+        XCTAssertEqual(capital.slots.map { $0?.text }, ["Should", "Would", "Could"])
+    }
+
+    func testASelectedWordOffersTheWordsItIsMixedUpWith() {
+        let engine = makeEngine()
+        let their = engine.barState(in: YapCorrectorContext(contextBefore: "I think ", selectedText: "their"))
+        XCTAssertEqual([their.primary?.text, their.secondary?.text], ["there", "they're"])
+        let then = engine.barState(in: YapCorrectorContext(contextBefore: "better ", selectedText: "then"))
+        XCTAssertEqual(then.primary?.text, "than")
+        // A misspelling's correction still comes first, with the word kept in its quotes.
+        let typo = engine.barState(in: YapCorrectorContext(contextBefore: "say ", selectedText: " \"teh\", "))
+        XCTAssertEqual(typo.verbatim?.text, " \"teh\", ")
+        XCTAssertEqual(typo.verbatim?.displayText, "“teh”")
+        XCTAssertEqual(typo.primary?.text, " \"the\", ")
     }
 
     func testSelectingMultipleWordsOrRestrictedFieldReturnsNoWordSuggestions() {
