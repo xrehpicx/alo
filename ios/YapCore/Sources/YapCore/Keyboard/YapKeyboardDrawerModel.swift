@@ -530,7 +530,8 @@ public final class YapKeyboardDrawerModel: ObservableObject {
 
     private var canStoreEmoji: Bool { store != nil && hasStorage }
 
-    /// The drawer opens on the user's own emoji (or recent stickers) where there are any.
+    /// The drawer always opens on Recent: the user's own emoji (or recent stickers) where there
+    /// are any, and what everyone gets where there are none.
     private func enterEmoji() {
         hasChosenCategory = false
         if !hasOwnRecents, expectsOwnEmoji, canStoreEmoji, !isPrivacyLocked {
@@ -547,7 +548,7 @@ public final class YapKeyboardDrawerModel: ObservableObject {
     private func showOwnEmoji(wasEmpty: Bool? = nil) {
         let priorEmpty = wasEmpty ?? (emojiShelf.emoji.isEmpty && recentStickers.isEmpty)
         restock()
-        let first = hasOwnRecents ? YapEmojiCategory.recents : .smileys
+        let first = YapEmojiCategory.recents
         guard !hasChosenCategory else { return }
         let hasNow = !emojiShelf.emoji.isEmpty || !recentStickers.isEmpty
         if emojiCategory != first || (first == .recents && priorEmpty && hasNow) {

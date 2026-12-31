@@ -408,8 +408,8 @@ final class YapTouchArbiterTests: XCTestCase {
         XCTAssertEqual(held.arbiter.nextDeadline, 0.425)
         XCTAssertEqual(held.tick(0.424), [])
         guard case .openAlternates(2, let ribbon, 0)? = held.tick(0.425).last else { return XCTFail("did not open") }
-        XCTAssertEqual(ribbon.items.joined(), "EÈÉÊËĒĖĘ")
-        held.move(2, to: CGPoint(x: ribbon.cellFrames[2].midX, y: ribbon.keyFrame.midY), time: 0.5)
+        XCTAssertEqual(ribbon.items.joined(), "E3ÈÉÊËĒĘ")
+        held.move(2, to: CGPoint(x: ribbon.cellFrames[3].midX, y: ribbon.keyFrame.midY), time: 0.5)
         XCTAssertEqual(held.up(2, time: 0.6).committedText, "É")
         XCTAssertEqual(held.text, "É")
     }
@@ -1383,7 +1383,7 @@ final class YapTouchArbiterTests: XCTestCase {
         let e = script.snapshot.typing("e")
         script.down(1, "e", time: 0)
         guard case .openAlternates(_, let ribbon, _)? = script.tick(0.4).last else { return XCTFail("did not open") }
-        XCTAssertEqual(ribbon.items.joined(), "eèéêëēėę")
+        XCTAssertEqual(ribbon.items.joined(), "e3èéêëēę")
         let y = e.visualFrame.midY
 
         // A wobble of the resting finger changes nothing.
@@ -1394,7 +1394,7 @@ final class YapTouchArbiterTests: XCTestCase {
         XCTAssertFalse(toThird.hasClick)
         // Moving within the same cell says nothing more.
         XCTAssertEqual(script.move(1, to: CGPoint(x: ribbon.cellFrames[2].midX + 3, y: y - 20), time: 0.55), [])
-        script.move(1, to: CGPoint(x: ribbon.cellFrames[5].midX, y: y), time: 0.6)
+        script.move(1, to: CGPoint(x: ribbon.cellFrames[6].midX, y: y), time: 0.6)
 
         let lift = script.up(1, time: 0.7)
         XCTAssertEqual(lift.committedText, "ē")
@@ -1462,8 +1462,8 @@ final class YapTouchArbiterTests: XCTestCase {
         script.arbiter.shiftMode = .once
         script.down(2, "e", time: 1)
         guard case .openAlternates(_, let ribbon, _)? = script.tick(1.4).last else { return XCTFail("did not open") }
-        XCTAssertEqual(ribbon.items.joined(), "EÈÉÊËĒĖĘ")
-        script.move(2, to: CGPoint(x: ribbon.cellFrames[1].midX, y: ribbon.keyFrame.midY), time: 1.5)
+        XCTAssertEqual(ribbon.items.joined(), "E3ÈÉÊËĒĘ")
+        script.move(2, to: CGPoint(x: ribbon.cellFrames[2].midX, y: ribbon.keyFrame.midY), time: 1.5)
         let lift = script.up(2, time: 1.6)
         // The alternate goes out exactly as picked, already a capital.
         XCTAssertEqual(lift.characterCommits, [YapCharacterCommit(touchID: 2, key: .character("e"), text: "È", base: "È", isAlternate: true)])
@@ -1474,7 +1474,7 @@ final class YapTouchArbiterTests: XCTestCase {
         script.down(5, "o", time: 4)
         guard case .openAlternates(_, let capsRibbon, let selected)? = script.tick(4.4).last else { return XCTFail("did not open") }
         XCTAssertEqual(capsRibbon.items[selected], "O")
-        script.move(5, to: CGPoint(x: capsRibbon.cellFrames[selected - 1].midX, y: capsRibbon.keyFrame.midY), time: 4.5)
+        script.move(5, to: CGPoint(x: capsRibbon.cellFrames[selected - 2].midX, y: capsRibbon.keyFrame.midY), time: 4.5)
         XCTAssertEqual(script.up(5, time: 4.6).committedText, "Ô")
         XCTAssertEqual(script.arbiter.shiftMode, .locked)
         XCTAssertEqual(script.text, "ÈÔ")
@@ -1484,7 +1484,7 @@ final class YapTouchArbiterTests: XCTestCase {
         var script = YapTouchScript()
         script.down(1, "e", time: 0)
         guard case .openAlternates(_, let ribbon, _)? = script.tick(0.4).last else { return XCTFail("did not open") }
-        script.move(1, to: CGPoint(x: ribbon.cellFrames[2].midX, y: ribbon.keyFrame.midY), time: 0.5)
+        script.move(1, to: CGPoint(x: ribbon.cellFrames[3].midX, y: ribbon.keyFrame.midY), time: 0.5)
         let second = script.down(2, "r", time: 0.6)
         XCTAssertEqual(second.committedText, "é")
         XCTAssertTrue(second.contains(.dismissAlternates(touchID: 1)))

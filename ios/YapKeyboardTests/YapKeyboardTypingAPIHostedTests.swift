@@ -1611,7 +1611,7 @@ final class YapKeyboardTypingAPIHostedTests: XCTestCase {
     func testTheTabsGoToTheirSectionsAndAFingerGoesThroughThem() throws {
         let host = showKeyboard(), picker = try openEmoji(host), grid = picker.grid, bar = picker.bar
         pump(0.1)
-        XCTAssertEqual(bar.category, .smileys, "there is nothing of the user's yet")
+        XCTAssertEqual(bar.category, .recents, "it opens on Recent, with suggestions, before there is anything of the user's")
         let tabCount = CGFloat(bar.showsStickersTab ? 11 : 10)
         let offset = bar.showsStickersTab ? 1 : 0
         XCTAssertGreaterThanOrEqual(bar.bounds.width / tabCount, 26, "room for tabs between ABC and Delete")
@@ -1900,7 +1900,7 @@ final class YapKeyboardTypingAPIHostedTests: XCTestCase {
 
         // Without Full Access what is picked is there for as long as the keyboard is.
         let host = showKeyboard(), open = try openEmoji(host, storage: false)
-        XCTAssertEqual(open.bar.category, .smileys)
+        XCTAssertEqual(open.bar.category, .recents)
         pick(open, 1, 0)
         host.session.drawers.close()
         pump(0.5)

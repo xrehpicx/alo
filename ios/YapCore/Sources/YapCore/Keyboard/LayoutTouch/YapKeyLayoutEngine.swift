@@ -500,6 +500,17 @@ public enum YapKeyLayoutEngine {
         )
     }
 
+    /// A key of the letters layer: a letter also offers the digit or mark printed in its
+    /// corner on `cornerSymbols`, which is what the deck's letters are.
+    private static func character(
+        _ output: String, x: CGFloat, width: CGFloat, cornerSymbols: YapKeyboardAlphaLayout?
+    ) -> Draft {
+        let isLetter = output.count == 1 && (output.first?.isLetter ?? false)
+        guard let layout = cornerSymbols, isLetter else { return character(output, x: x, width: width) }
+        let symbol = layout.flickSymbol(for: output)
+        return character(output, x: x, width: width, alternates: YapKeyAlternates.alternates(for: output, symbol: symbol))
+    }
+
     private static func rowDrafts(
         request: YapKeyLayoutRequest, layer: YapKeyboardLayer, returnKey: YapReturnKeyState, frame: Frame
     ) -> [[Draft]] {
@@ -508,7 +519,9 @@ public enum YapKeyLayoutEngine {
             return keypadDrafts(request: request, frame: frame)
         case .letters:
             let letters = request.options.alphaLayout
-            return characterRows(letters.rows, thirdRowLeft: shiftDraft, frame: frame, isGrid: letters.isGrid)
+            return characterRows(
+                letters.rows, thirdRowLeft: shiftDraft, frame: frame, isGrid: letters.isGrid, cornerSymbols: letters
+            )
                 + [bottomRow(request: request, layer: layer, returnKey: returnKey, frame: frame)]
         case .numbers:
             return characterRows(numberRows, thirdRowLeft: { x, width in
@@ -530,9 +543,16 @@ public enum YapKeyLayoutEngine {
     /// The three rows above the bottom row. The third has a function key at each end and
     /// its characters share the span seven letters take. More than seven of them, as Dvorak
     /// has, take what narrower function keys leave.
+    ///
+    /// With `cornerSymbols`, a letter's long press also offers the digit or mark printed in
+    /// its corner for that layout.
     private static func characterRows(
-        _ rows: [[String]], thirdRowLeft: (CGFloat, CGFloat) -> Draft, frame: Frame, isGrid: Bool = false
+        _ rows: [[String]], thirdRowLeft: (CGFloat, CGFloat) -> Draft, frame: Frame, isGrid: Bool = false,
+        cornerSymbols: YapKeyboardAlphaLayout? = nil
     ) -> [[Draft]] {
+        func character(_ output: String, x: CGFloat, width: CGFloat) -> Draft {
+            YapKeyLayoutEngine.character(output, x: x, width: width, cornerSymbols: cornerSymbols)
+        }
         let step = frame.unit + frame.gap
         let top = rows[0].enumerated().map { index, output in
             character(output, x: frame.rowLeft + CGFloat(index) * step, width: frame.unit)
@@ -543,7 +563,7 @@ public enum YapKeyLayoutEngine {
         }
 
         if isGrid || rows[2].count > 7 {
-            return [top, middle, wideThirdRow(rows[2], left: thirdRowLeft, frame: frame, isGrid: isGrid)]
+            return [top, middle, wideThirdRow(rows[2], left: thirdRowLeft, frame: frame, isGrid: isGrid, character: character)]
         }
         let lettersStart = frame.centredStart(count: 7)
         let lettersEnd = lettersStart + 7 * frame.unit + 6 * frame.gap
@@ -565,7 +585,8 @@ public enum YapKeyLayoutEngine {
     /// letters the next ones, and Delete the rest. Otherwise the letters share what Shift and
     /// Delete, a fifth wider than a letter, leave.
     private static func wideThirdRow(
-        _ outputs: [String], left: (CGFloat, CGFloat) -> Draft, frame: Frame, isGrid: Bool
+        _ outputs: [String], left: (CGFloat, CGFloat) -> Draft, frame: Frame, isGrid: Bool,
+        character: (String, CGFloat, CGFloat) -> Draft
     ) -> [Draft] {
         let gap = frame.gap
         let shiftWidth = isGrid ? frame.unit : frame.unit * 1.2
@@ -576,7 +597,7 @@ public enum YapKeyLayoutEngine {
             : max((frame.rowRight - shiftWidth - gap - start - (count - 1) * gap) / count, 1)
         var row = [left(frame.rowLeft, shiftWidth)]
         for (index, output) in outputs.enumerated() {
-            row.append(character(output, x: start + CGFloat(index) * (cell + gap), width: cell))
+            row.append(character(output, start + CGFloat(index) * (cell + gap), cell))
         }
         let deleteStart = start + count * (cell + gap)
         row.append(Draft(
@@ -621,6 +642,7 @@ public enum YapKeyLayoutEngine {
         let rows: [[String]]
         let columns: [Int]
         let left: Draft
+        let cornerSymbols: YapKeyboardAlphaLayout? = layer == .letters ? request.options.alphaLayout : nil
         switch layer {
         case .letters, .numberPad:
             rows = request.options.alphaLayout.rows
@@ -648,7 +670,10 @@ public enum YapKeyLayoutEngine {
         func letterRow(_ outputs: ArraySlice<String>, from start: CGFloat) -> [Draft] {
             let span = CGFloat(outputs.count) * (unit + gap) - gap
             return outputs.enumerated().map { index, output in
-                character(output, x: start + (half - span) / 2 + CGFloat(index) * (unit + gap), width: unit)
+                character(
+                    output, x: start + (half - span) / 2 + CGFloat(index) * (unit + gap), width: unit,
+                    cornerSymbols: cornerSymbols
+                )
             }
         }
         /// The same with a function key at one end, which has what the letters leave and is
@@ -663,7 +688,7 @@ public enum YapKeyLayoutEngine {
             // The letters are against the pad, where the thumb is.
             let lettersStart = isLeading ? start + half - count * (cell + gap) + gap : start
             let letters = outputs.enumerated().map { index, output in
-                character(output, x: lettersStart + CGFloat(index) * (cell + gap), width: cell)
+                character(output, x: lettersStart + CGFloat(index) * (cell + gap), width: cell, cornerSymbols: cornerSymbols)
             }
             return isLeading ? [function] + letters : letters + [function]
         }

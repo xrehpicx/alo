@@ -482,12 +482,8 @@ final class YapKeyLayoutGeometryTests: XCTestCase {
 
     func testTheUSEnglishAlternatesAreAllThere() {
         let expected: [String: String] = [
-            "a": "aàáâäæãåā", "c": "cçćč", "e": "eèéêëēėę", "i": "iîïíīįì8", "l": "lł", "n": "nñń",
-            "o": "oôöòóœøōõ", "s": "sßśš", "u": "uûüùúū7", "y": "yÿ6", "z": "zžźż",
-            // The keys without accents: the digit over the top row's, and a mark for the rest.
-            "q": "q1", "w": "w2", "r": "r4", "t": "t5", "p": "p0",
-            "d": "d$", "f": "f&", "g": "g-", "h": "h+", "j": "j(", "k": "k)",
-            "x": "x*", "v": "v:", "b": "b;", "m": "m?",
+            "a": "aàáâäæãå", "c": "cçćč", "e": "eèéêëēę", "i": "iîïíīįì", "l": "lł", "n": "nñń",
+            "o": "oôöòóœøõ", "s": "sßśš", "u": "uûüùúū", "y": "yÿ", "z": "zžźż",
             "0": "0°", "-": "-–—•", "/": "/\\", "$": "$₽¥€¢£₩", "&": "&§",
             "\"": "\"«»„“”", "'": "'`‘’", ".": ".…", "?": "?¿", "!": "!¡", "%": "%‰",
             ",": ",;", ":": ":;", ";": ";:", "(": "([{<", ")": ")]}>", "@": "@©®™"
@@ -497,17 +493,31 @@ final class YapKeyLayoutGeometryTests: XCTestCase {
         }
         XCTAssertEqual(YapKeyAlternates.alternates(for: ".com"), [".com", ".net", ".org", ".edu", ".us"])
         XCTAssertEqual(YapKeyAlternates.alternates(for: "1"), [])
+        XCTAssertEqual(YapKeyAlternates.alternates(for: "q"), [])
+        XCTAssertEqual(YapKeyAlternates.alternates(for: "q", symbol: "1"), ["q", "1"])
+        XCTAssertEqual(YapKeyAlternates.alternates(for: "s", symbol: "#"), ["s", "#", "ß", "ś", "š"])
 
-        // Each one is on the key that types its base, on whichever layer that key lives.
+        // Each one is on the key that types its base, on whichever layer that key lives. A
+        // letter's long press offers the mark in its corner first, then its accents.
         let letters = layout(390)
+        let corner: [String: String] = [
+            "a": "aàáâäæãå", "e": "eèéêëēę", "i": "iîïíīįì", "o": "oôöòóœøõ", "s": "sßśš",
+            "u": "uûüùúū", "y": "yÿ", "c": "cçćč", "l": "lł", "n": "nñń", "z": "zžźż"
+        ]
         for base in "abcdefghijklmnopqrstuvwxyz".map(String.init) {
-            XCTAssertGreaterThan(YapKeyAlternates.alternates(for: base).count, 1, base)
-            XCTAssertEqual(YapKeyAlternates.alternates(for: base).first, base)
             let key = letters.typing(base)
-            XCTAssertEqual(key.alternates.first, base)
+            let symbol = YapKeyboardAlphaLayout.qwerty.flickSymbol(for: base)!
+            let accents = (corner[base] ?? base).dropFirst().map(String.init)
+            XCTAssertEqual(key.alternates, [base, symbol] + accents, base)
             XCTAssertEqual(key.defaultAlternateIndex, 0)
             XCTAssertTrue(key.hasAlternates)
         }
+        // The marks go by where a key is, so another layout's letters offer what they show.
+        var colemak = YapKeyLayoutRequest(availableWidth: 390)
+        colemak.options.alphaLayout = .colemakDH
+        let colemakDeck = YapKeyLayoutEngine.layout(colemak)
+        XCTAssertEqual(colemakDeck.typing("r").alternates, ["r", "#"])
+        XCTAssertEqual(colemakDeck.typing("f").alternates, ["f", "3"])
         let numbers = layout(390, layer: .numbers)
         for base in ["0", "-", "/", "$", "&", "\"", "'", ".", "?", "!", ",", ":", ";", "(", ")", "@"] {
             XCTAssertEqual(numbers.typing(base).alternates, YapKeyAlternates.alternates(for: base), base)
@@ -517,10 +527,10 @@ final class YapKeyLayoutGeometryTests: XCTestCase {
 
     func testAlternatesAreCapitalsWhileShiftIsOn() {
         let snapshot = layout(390)
-        XCTAssertEqual(snapshot.typing("e").alternates(shifted: true).joined(), "EÈÉÊËĒĖĘ")
-        XCTAssertEqual(snapshot.typing("e").alternates(shifted: false).joined(), "eèéêëēėę")
+        XCTAssertEqual(snapshot.typing("e").alternates(shifted: true).joined(), "E3ÈÉÊËĒĘ")
+        XCTAssertEqual(snapshot.typing("e").alternates(shifted: false).joined(), "e3èéêëēę")
         // One key still types one character.
-        XCTAssertEqual(snapshot.typing("s").alternates(shifted: true), ["S", "ẞ", "Ś", "Š"])
+        XCTAssertEqual(snapshot.typing("s").alternates(shifted: true), ["S", "#", "ẞ", "Ś", "Š"])
         XCTAssertEqual(snapshot.typing("e").output(shifted: true), "E")
         XCTAssertEqual(snapshot.typing("e").label(shifted: true), "E")
 
@@ -604,14 +614,14 @@ final class YapKeyLayoutGeometryTests: XCTestCase {
         let left = YapKeyLayoutEngine.alternateRibbonGeometry(for: e, in: snapshot, shifted: false)!
         XCTAssertTrue(left.expandsRight)
         XCTAssertEqual(left.cellFrames[0].midX, e.visualFrame.midX, accuracy: 0.001)
-        XCTAssertEqual(left.items.joined(), "eèéêëēėę")
+        XCTAssertEqual(left.items.joined(), "e3èéêëēę")
 
         let o = snapshot.typing("o")
         let right = YapKeyLayoutEngine.alternateRibbonGeometry(for: o, in: snapshot, shifted: false)!
         XCTAssertFalse(right.expandsRight)
         XCTAssertEqual(right.cellFrames.last!.midX, o.visualFrame.midX, accuracy: 0.001)
         XCTAssertEqual(right.items.last, "o")
-        XCTAssertEqual(right.items.joined(), "õōøœóòöôo")
+        XCTAssertEqual(right.items.joined(), "õøœóòöô9o")
         XCTAssertLessThan(right.frame.minX, o.visualFrame.minX)
 
         // The top row's alternates sit over the accessory bar, 2 pt down at the least.

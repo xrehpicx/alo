@@ -69,19 +69,19 @@ final class YapEmojiPickerTests: XCTestCase {
         }
     }
 
-    func testWithNothingOfTheUsersItSuggestsAndOpensOnTheSmileys() async {
+    func testWithNothingOfTheUsersItStillOpensOnRecentWithSuggestions() async {
         let model = makeModel()
         model.show(.emoji)
         await settle()
-        XCTAssertEqual(model.emojiCategory, .smileys)
+        XCTAssertEqual(model.emojiCategory, .recents)
         XCTAssertEqual(shelf(model), YapEmojiFavourites.starters)
         XCTAssertEqual(model.emojiShelf.title, "Suggested")
-        model.select(.recents)
-        XCTAssertEqual(model.emojiCategory, .recents, "it can be gone to all the same")
-        // From the second time on it is known that there is nothing, and it opens there at once.
+        model.select(.smileys)
+        XCTAssertEqual(model.emojiCategory, .smileys, "the others can be gone to")
+        // Each time it opens, it opens on Recent again.
         model.close()
         model.show(.emoji)
-        XCTAssertEqual(model.emojiCategory, .smileys)
+        XCTAssertEqual(model.emojiCategory, .recents)
     }
 
     func testItOpensOnTheUsersOwn() async throws {
@@ -161,7 +161,8 @@ final class YapEmojiPickerTests: XCTestCase {
         for model in [YapKeyboardDrawerModel(store: nil), makeModel()] {
             model.hasStorage = false
             model.show(.emoji)
-            XCTAssertEqual(model.emojiCategory, .smileys)
+            XCTAssertEqual(model.emojiCategory, .recents)
+            XCTAssertEqual(shelf(model), YapEmojiFavourites.starters)
             model.picked("👍🏿", tone: .dark)
             XCTAssertEqual(shelf(model), ["👍"])
             model.close()
@@ -239,7 +240,8 @@ final class YapEmojiPickerTests: XCTestCase {
         model.show(.emoji)
         await settle()
         assertNothingOfTheUsers("opened again")
-        XCTAssertEqual(model.emojiCategory, .smileys)
+        XCTAssertEqual(model.emojiCategory, .recents, "Recent, with what everyone gets in it")
+        XCTAssertEqual(shelf(model), YapEmojiFavourites.starters)
         XCTAssertEqual(try files.map { try Data(contentsOf: $0) }, written)
 
         setLock(false)
@@ -665,7 +667,8 @@ final class YapEmojiPickerTests: XCTestCase {
         let model = makeModel()
         model.show(.emoji)
         await settle()
-        XCTAssertEqual(model.emojiCategory, .smileys, "starts on Smileys when no recents exist")
+        XCTAssertEqual(model.emojiCategory, .recents, "starts on Recent, with suggestions, when no recents exist")
+        XCTAssertFalse(model.emojiShelf.isOwn)
 
         // Record a recent and re-open: must jump cleanly to Recents once loaded.
         try recents.record("🔥")
