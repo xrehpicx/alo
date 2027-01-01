@@ -90,10 +90,19 @@ public struct YapSwipeHapticTicker: Sendable {
     }
 
     /// The finger lifted and a word went in. Once for each swipe.
-    public mutating func committed() -> YapHapticTap? {
+    ///
+    /// - Parameter confident: A decisive swipe gets the full commit tap; a close call gets a
+    ///   softer tap so the thumb feels when the runner-up is sitting in slot 0.
+    public mutating func committed(confident: Bool = true) -> YapHapticTap? {
         guard isActive else { return nil }
         cancelled()
-        return tap(spec.wordCommitIntensity)
+        let scale = confident ? 1.0 : 0.65
+        let sharpness = confident ? spec.glideSharpness : spec.glideSharpness * 0.72
+        return YapHapticTap(
+            intensity: spec.wordCommitIntensity * scale,
+            sharpness: sharpness,
+            fallbackStyle: spec.fallbackStyle
+        )
     }
 
     /// The swipe came to nothing, or is over: nothing more is felt of it.

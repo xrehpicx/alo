@@ -460,6 +460,56 @@ extension YapGlideDecoderTests {
         XCTAssertTrue(YapGlideContext.followers(of: nil).isEmpty)
         XCTAssertTrue(YapGlideContext.followers(of: "zzzz").isEmpty)
     }
+
+    func testConfusablePairContextSeparatesFineAndFind() {
+        let decoder = YapGlideDecoder()
+        let finePath = geometry.idealPath(for: "fine")
+        let findPath = geometry.idealPath(for: "find")
+        // Lift midway between E and D (a classic sloppy `fine` ending).
+        let midEnd = CGPoint(
+            x: (finePath.last!.x + findPath.last!.x) / 2,
+            y: (finePath.last!.y + findPath.last!.y) / 2
+        )
+        let ambiguous = YapGlideSynthesizer.densify(Array(finePath.dropLast()) + [midEnd], spacing: 5)
+
+        for prev in ["I'm", "it's", "that's", "feel", "doing", "sounds"] {
+            XCTAssertEqual(
+                decoder.decode(path: ambiguous, geometry: geometry, previousWord: prev).first?.word,
+                "fine",
+                "after '\(prev)'"
+            )
+        }
+        for prev in ["to", "can't", "help", "didn't"] {
+            XCTAssertEqual(
+                decoder.decode(path: ambiguous, geometry: geometry, previousWord: prev).first?.word,
+                "find",
+                "after '\(prev)'"
+            )
+        }
+    }
+
+    func testSuppressedWordDemotesRejectedGlideInFavorOfRunnerUp() {
+        let decoder = YapGlideDecoder()
+        let finePath = geometry.idealPath(for: "fine")
+        let findPath = geometry.idealPath(for: "find")
+        let lowEnd = CGPoint(
+            x: finePath.last!.x * 0.48 + findPath.last!.x * 0.52,
+            y: finePath.last!.y * 0.48 + findPath.last!.y * 0.52
+        )
+        let path = YapGlideSynthesizer.densify(Array(finePath.dropLast()) + [lowEnd], spacing: 5)
+
+        let firstRead = decoder.decode(path: path, geometry: geometry)
+        XCTAssertEqual(firstRead.first?.word, "find")
+        XCTAssertTrue(firstRead.contains { $0.word == "fine" })
+        XCTAssertFalse(YapGlideDecoder.isConfident(firstRead), "close call should not be marked confident (margin: \(firstRead[0].score - firstRead[1].score))")
+
+        let cleanHello = decoder.decode(path: geometry.idealPath(for: "hello"), geometry: geometry)
+        XCTAssertEqual(cleanHello.first?.word, "hello")
+        XCTAssertTrue(YapGlideDecoder.isConfident(cleanHello), "clean 'hello' swipe should be confident (candidates: \(cleanHello.map { "\($0.word)=\($0.score)" }))")
+
+        let afterReject = decoder.decode(path: path, geometry: geometry, suppressedWords: ["find"])
+        XCTAssertEqual(afterReject.first?.word, "fine", "rejecting 'find' promotes runner-up 'fine'")
+    }
 }
 
 extension YapGlideDecoderTests {

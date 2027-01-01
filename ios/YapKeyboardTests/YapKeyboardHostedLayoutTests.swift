@@ -656,7 +656,11 @@ final class YapKeyboardHostedLayoutTests: XCTestCase {
             let swiped = bridge.text.dropFirst(before.count).lowercased()
             XCTAssertTrue(swiped.contains("xylot"), swiped)
             XCTAssertNil(session.coordinator.pinnedQuickType, "nothing stands in the way of the next word")
-            XCTAssertFalse(session.quickType.slots.contains { $0?.kind == .glide })
+            if predictiveBar {
+                XCTAssertEqual(session.quickType.verbatim?.kind, .glide, "close-call runner-up stays one tap away in slot 0")
+            } else {
+                XCTAssertFalse(session.quickType.slots.contains { $0?.kind == .glide })
+            }
 
             func learnedOnBar() -> [Int] {
                 session.quickType.slots.indices.filter {

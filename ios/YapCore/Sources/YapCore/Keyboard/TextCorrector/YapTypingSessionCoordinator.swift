@@ -381,6 +381,9 @@ public final class YapTypingSessionCoordinator {
         /// It and the others the swipe could have been, best first, each in the case it would
         /// be typed in. The bar offers the others once Backspace has taken this one out.
         var candidates: [String]
+        /// Whether the decoder beat the runner-up cleanly. When false, the bar keeps the
+        /// runner-up one tap away in slot 0 while slots 1–2 continue next-word predictions.
+        var isConfident: Bool = true
         var documentID: String?
         var cursorToken: UInt64
         /// The edit generation it was made in: any edit after it retires it.
@@ -390,6 +393,18 @@ public final class YapTypingSessionCoordinator {
     }
 
     private var glide: GlideRecord?
+
+    /// Short-lived memory of swiped words the user just deleted with Backspace at this
+    /// exact spot, so an immediate re-swipe suppresses the rejected word and picks the runner-up.
+    /// Never kept in restricted/secure fields or under Privacy Lock.
+    private struct RejectedGlide {
+        var words: [String]
+        var documentID: String?
+        var cursorToken: UInt64
+        var generation: UInt64
+    }
+
+    private var rejectedGlide: RejectedGlide?
 
     /// The swipe Backspace just took back, for the bar to offer the other words it could have
     /// been. Gone with the next edit or cursor move.
@@ -496,6 +511,7 @@ public final class YapTypingSessionCoordinator {
     private func forgetRememberedText() {
         glide = nil
         undoneGlide = nil
+        rejectedGlide = nil
         pickedSentence = nil
         silentInsertion = nil
         typedRun.forget()
@@ -519,6 +535,11 @@ public final class YapTypingSessionCoordinator {
         var held: [String] = []
         if let glide { held += [glide.inserted] + glide.candidates }
         if let undoneGlide { held += undoneGlide.candidates }
+        if let rejectedGlide {
+            for word in rejectedGlide.words where !held.contains(word) && touchDeleted?.text.lowercased() != word {
+                held.append(word)
+            }
+        }
         if let pickedSentence { held += [pickedSentence.text, pickedSentence.context] }
         if let sweep { held.append(sweep.taken.text) }
         if let sweepUndo { held.append(sweepUndo.text) }
@@ -570,11 +591,26 @@ public final class YapTypingSessionCoordinator {
     public var isPrivacyLocked = false {
         didSet {
             guard isPrivacyLocked != oldValue else { return }
-            if isPrivacyLocked, lastKnownSelection != nil {
-                lastKnownSelection = nil
-                editGeneration &+= 1
+            if isPrivacyLocked {
+                rejectedGlide = nil
+                if lastKnownSelection != nil {
+                    lastKnownSelection = nil
+                    editGeneration &+= 1
+                }
             }
         }
+    }
+
+    /// Lowercased words just deleted via Backspace after a swipe at the current cursor spot,
+    /// for `YapGlideDecoder` to demote on an immediate re-swipe. Always empty under Privacy Lock
+    /// or in secure/restricted fields.
+    public var recentlyRejectedGlideWords: Set<String> {
+        guard !isPrivacyLocked, !policy.isRestricted, shadowEngine.isEnabled,
+              let rejected = rejectedGlide,
+              rejected.generation == editGeneration,
+              shadowEngine.isCurrent(documentID: rejected.documentID, cursorToken: rejected.cursorToken)
+        else { return [] }
+        return Set(rejected.words)
     }
 
     /// The selected text last reported by the host, or `nil` in restricted/secure fields or under Privacy Lock.
@@ -1323,8 +1359,11 @@ public final class YapTypingSessionCoordinator {
     ///
     /// - Parameter candidates: The decoder's words, best first, as the lexicon writes
     ///   them. Shift and Caps Lock are applied here.
+    /// - Parameter isConfident: Whether the top candidate beat the runner-up cleanly. When
+    ///   `false`, the runner-up stays one tap away in slot 0 and the untouched guess is not
+    ///   credited to the personal model until confirmed or swapped.
     @discardableResult
-    public func handleGlide(candidates: [String], now: TimeInterval) -> YapTypingResult {
+    public func handleGlide(candidates: [String], isConfident: Bool = true, now: TimeInterval) -> YapTypingResult {
         prepare(now: now)
         backspace.end()
         guard !policy.isRestricted else { return finish([.ignored]) }
@@ -1346,8 +1385,23 @@ public final class YapTypingSessionCoordinator {
             let word = shapedForShift(candidate, capitalizes: startsSentence)
             if !shaped.contains(word) { shaped.append(word) }
         }
-        guard let word = shaped.first else { return finish([.ignored]) }
+        guard !shaped.isEmpty else { return finish([.ignored]) }
 
+        // If the user just deleted this exact word with Backspace and immediately re-swiped
+        // a compatible path, demote the rejected word behind the first non-rejected runner-up.
+        let rejectedSet = recentlyRejectedGlideWords
+        if !rejectedSet.isEmpty, shaped.count >= 2,
+           rejectedSet.contains(YapKeyboardEditDistance.normalized(shaped[0])),
+           let alternateIndex = shaped.dropFirst().firstIndex(where: { candidate in
+               !rejectedSet.contains(YapKeyboardEditDistance.normalized(candidate))
+                   && YapTypingLearner.couldBeOneSwipe(shaped[0], candidate, on: letterKeys)
+           }) {
+            let promoted = shaped.remove(at: alternateIndex)
+            shaped.insert(promoted, at: 0)
+        }
+        let word = shaped[0]
+
+        let priorRejected = rejectedGlide
         insert(prefix + word, now: now)
         noteWordFinished(in: current, correction: nil)
         if notesFaultLines, shaped.count > 1 {
@@ -1355,7 +1409,7 @@ public final class YapTypingSessionCoordinator {
         }
         learner.swiped(
             word, after: current.text + prefix, startsAtFieldStart: current.startsAtFieldStart,
-            isCapsLockActive: shift.state == .capsLock, traits: traits
+            isCapsLockActive: shift.state == .capsLock, traits: traits, isConfident: isConfident
         )
         shadowEngine.invalidateTransientRecords()
         punctuation.noteUnrelatedAction()
@@ -1365,10 +1419,23 @@ public final class YapTypingSessionCoordinator {
                 prefix: prefix,
                 word: word,
                 candidates: Array(shaped.prefix(Self.maximumGlideCandidates)),
+                isConfident: isConfident,
                 documentID: shadowEngine.shadow.documentID,
                 cursorToken: shadowEngine.shadow.cursorToken,
                 generation: editGeneration
             )
+            // Keep prior rejected words tied to this new swipe's generation so a second
+            // immediate Backspace remembers both, while any non-swipe edit expires them.
+            if var kept = priorRejected, !rejectedSet.isEmpty {
+                kept.generation = editGeneration
+                kept.documentID = shadowEngine.shadow.documentID
+                kept.cursorToken = shadowEngine.shadow.cursorToken
+                rejectedGlide = kept
+            } else {
+                rejectedGlide = nil
+            }
+        } else {
+            rejectedGlide = nil
         }
         return finish([.glideInserted])
     }
@@ -1464,9 +1531,11 @@ public final class YapTypingSessionCoordinator {
             else { return finish([.ignored]) }
             replace(deleting: record.word.count, inserting: candidate.text, now: now)
             learner.swipeReplaced(by: candidate.text)
+            rejectedGlide = nil
             shadowEngine.invalidateTransientRecords()
             punctuation.noteUnrelatedAction()
             record.word = candidate.text
+            record.isConfident = true
             record.generation = editGeneration
             glide = record
             return finish([.glideReplaced])
@@ -1566,10 +1635,12 @@ public final class YapTypingSessionCoordinator {
         punctuation.noteUnrelatedAction()
         shift.consumeForInsertedCharacter(isLetter: true)
         undoneGlide = nil
+        rejectedGlide = nil
         glide = GlideRecord(
             prefix: undone.prefix,
             word: word,
             candidates: [word] + undone.candidates.filter { $0 != word },
+            isConfident: true,
             documentID: shadowEngine.shadow.documentID,
             cursorToken: shadowEngine.shadow.cursorToken,
             generation: editGeneration
@@ -2338,6 +2409,7 @@ public final class YapTypingSessionCoordinator {
         settled = nil
         projectedContext = nil
         shadowEngine.recordCursorMove()
+        rejectedGlide = nil
         learner.placeLost()
         typedRun.forget()
         pairClosers = []
@@ -2536,6 +2608,7 @@ public final class YapTypingSessionCoordinator {
         hostAgreedAtLastLook = false
         selection = .unknown
         shadowEngine.recordCursorMove()
+        rejectedGlide = nil
         learner.placeLost()
         typedRun.forget()
         pairClosers = []
@@ -2883,7 +2956,24 @@ public final class YapTypingSessionCoordinator {
     private func computeQuickType() -> YapQuickTypeBarState {
         if let pinned = pinnedBar() { return pinned }
         guard policy.allowsPredictions, shadowEngine.isEnabled else { return .suppressed }
-        return corrector.barState(in: correctorContext(barContext()))
+        return applyCloseGlideRunnerUp(to: corrector.barState(in: correctorContext(barContext())))
+    }
+
+    /// On a close-call swipe, keeps the runner-up one tap away in slot 0 (left) while slots
+    /// 1 and 2 continue showing next-word predictions. Never active under Privacy Lock or
+    /// after the user swaps/moves on.
+    private func applyCloseGlideRunnerUp(to state: YapQuickTypeBarState) -> YapQuickTypeBarState {
+        guard !state.isSuppressed, !isPrivacyLocked,
+              let record = currentGlide(),
+              !record.isConfident,
+              let runnerUp = record.candidates.first(where: { $0 != record.word })
+        else { return state }
+        let nextWords = [state.primary, state.secondary, state.verbatim].compactMap { $0 }
+        return YapQuickTypeBarState(
+            verbatim: YapQuickTypeCandidate(text: runnerUp, kind: .glide),
+            primary: nextWords.indices.contains(0) ? nextWords[0] : nil,
+            secondary: nextWords.indices.contains(1) ? nextWords[1] : nil
+        )
     }
 
     /// The text the bar is worked out for. A word that was just swiped is finished, though no
@@ -2917,7 +3007,8 @@ public final class YapTypingSessionCoordinator {
 
     /// A bar worked out for the text, unless the typing engine has one of its own up.
     private func merged(_ state: YapQuickTypeBarState) -> YapQuickTypeBarState {
-        pinnedBar() ?? state
+        if let pinned = pinnedBar() { return pinned }
+        return applyCloseGlideRunnerUp(to: state)
     }
 
     /// When the host app (Notes, Messages, Mail) auto-curls a straight apostrophe in a
@@ -2997,6 +3088,11 @@ public final class YapTypingSessionCoordinator {
         // A record that no longer stands is let go, so nothing typed outlives its use.
         if glide != nil, currentGlide() == nil { glide = nil }
         if undoneGlide != nil, currentUndoneGlide() == nil { undoneGlide = nil }
+        if let rejected = rejectedGlide,
+           rejected.generation != editGeneration
+            || !shadowEngine.isCurrent(documentID: rejected.documentID, cursorToken: rejected.cursorToken) {
+            rejectedGlide = nil
+        }
         if let pickedSentence, pickedSentence.generation != editGeneration { self.pickedSentence = nil }
         if let silentInsertion, silentInsertion.generation != editGeneration { self.silentInsertion = nil }
         if sweepUndo != nil, currentSweepUndo() == nil { sweepUndo = nil }
@@ -3014,7 +3110,8 @@ public final class YapTypingSessionCoordinator {
             quickType = pinned
         } else if quickTypeGeneration != editGeneration || quickType.isPinned {
             // The stored bar was computed for other text. A tap on it must do nothing.
-            quickType = policy.allowsPredictions && shadowEngine.isEnabled ? .empty : .suppressed
+            let base: YapQuickTypeBarState = policy.allowsPredictions && shadowEngine.isEnabled ? .empty : .suppressed
+            quickType = applyCloseGlideRunnerUp(to: base)
         }
         quickTypeGeneration = editGeneration
         return YapTypingResult(
@@ -3200,6 +3297,29 @@ public final class YapTypingSessionCoordinator {
                     cursorToken: record.cursorToken,
                     generation: editGeneration
                 )
+            }
+            if !isPrivacyLocked, !policy.isRestricted, shadowEngine.isEnabled {
+                let normalizedWord = YapKeyboardEditDistance.normalized(record.word)
+                if !normalizedWord.isEmpty {
+                    var words: [String]
+                    if let existing = rejectedGlide,
+                       existing.documentID == record.documentID,
+                       existing.cursorToken == record.cursorToken {
+                        words = existing.words
+                    } else {
+                        words = []
+                    }
+                    if !words.contains(normalizedWord) {
+                        words.append(normalizedWord)
+                        if words.count > 3 { words.removeFirst(words.count - 3) }
+                    }
+                    rejectedGlide = RejectedGlide(
+                        words: words,
+                        documentID: record.documentID,
+                        cursorToken: record.cursorToken,
+                        generation: editGeneration
+                    )
+                }
             }
             learner.swipeUndone()
             lastRemoved = record.word

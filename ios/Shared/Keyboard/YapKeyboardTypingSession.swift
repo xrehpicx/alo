@@ -290,6 +290,7 @@ public final class YapKeyboardTypingSession: ObservableObject {
     var onReedBarYield: ((Bool) -> Void)?
     /// A word was swiped: where its letters are, for the trail to show.
     var onGlideRead: (([YapGlideLetterAnchor]) -> Void)?
+    var onGlideLanding: ((CGPoint) -> Void)?
 
     // MARK: QuickType plumbing
 
@@ -1143,6 +1144,9 @@ public final class YapKeyboardTypingSession: ObservableObject {
         settings.glideTyping && coordinator.policy.allowsPredictions && !silent.capturesKeys
     }
 
+    /// Whether the most recent successful glide was a confident read (false on close calls).
+    private(set) var lastGlideWasConfident = true
+
     /// A finger slid from letter to letter and lifted. Reads its path as a word and types
     /// the likeliest; the bar offers the others. Returns `false` when the path reads as no
     /// word, and nothing was typed.
@@ -1157,12 +1161,30 @@ public final class YapKeyboardTypingSession: ObservableObject {
         }
         if !own.isEmpty { decoder.lexicons.append(YapGlideLexicon(userWords: own)) }
         let candidates = decoder.decode(
-            path: points, geometry: geometry, previousWord: coordinator.previousWordHint,
+            path: points,
+            geometry: geometry,
+            previousWord: coordinator.previousWordHint,
+            suppressedWords: coordinator.recentlyRejectedGlideWords,
             limit: YapTypingSessionCoordinator.maximumGlideCandidates
         )
         guard !candidates.isEmpty else { return false }
-        if settings.customization.craft.glideTrailNodes, let read = candidates.first { onGlideRead?(read.anchors) }
-        let result = finish(coordinator.handleGlide(candidates: candidates.map(\.word), now: now), now: now)
+        let isConfident = YapGlideDecoder.isConfident(candidates)
+        lastGlideWasConfident = isConfident
+        if let read = candidates.first {
+            if settings.customization.craft.glideTrailNodes {
+                onGlideRead?(read.anchors)
+            } else if let endAnchor = read.anchors.last {
+                onGlideLanding?(endAnchor.pathPoint)
+            }
+        }
+        let result = finish(
+            coordinator.handleGlide(candidates: candidates.map(\.word), isConfident: isConfident, now: now),
+            now: now
+        )
+        if !isConfident, settings.predictiveBar, coordinator.quickType.verbatim?.kind == .glide,
+           quickType != coordinator.quickType {
+            quickType = coordinator.quickType
+        }
         return result.contains(.glideInserted)
     }
 

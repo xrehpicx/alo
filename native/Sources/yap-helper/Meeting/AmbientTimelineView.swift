@@ -40,6 +40,7 @@ struct AmbientTimelineView: View {
     private let vaultBackend: AmbientVaultKeyBackend
     @State private var activity = TabActivityState()
     @State private var docsReloadNonce = 0
+    @State private var currentCalendarDay: Date = Calendar.current.startOfDay(for: Date())
     @State private var selectedDay: Date = Calendar.current.startOfDay(for: Date())
     @State private var expandedId: String?
     @State private var filter: Filter
@@ -422,10 +423,12 @@ struct AmbientTimelineView: View {
             TabActivityObserver(
                 onAppearActive: {
                     activity.isActive = true
+                    advanceDayIfNeeded()
                 },
                 onChange: { active in
                     activity.isActive = active
                     if active {
+                        advanceDayIfNeeded()
                         consumeJump()
                         consumeDayJump()
                         pushWindowBackdrop()
@@ -517,14 +520,36 @@ struct AmbientTimelineView: View {
             player.stopClip()
         }
         .onAppear {
+            advanceDayIfNeeded()
             consumeJump()
             consumeDayJump()
         }
-        .onChange(of: store.meetingsRevision) { _, _ in consumeJump() }
+        .onChange(of: store.meetingsRevision) { _, _ in
+            advanceDayIfNeeded()
+            consumeJump()
+        }
+    }
+
+    private func advanceDayIfNeeded() {
+        let next = AmbientTimelineStore.rolledOverDay(
+            selected: selectedDay,
+            previousToday: currentCalendarDay,
+            now: Date(),
+            calendar: calendar
+        )
+        if next.today != currentCalendarDay {
+            currentCalendarDay = next.today
+        }
+        if next.selected != selectedDay {
+            selectedDay = next.selected
+        }
     }
 
     var body: some View {
         observedRootContent
+        .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in
+            advanceDayIfNeeded()
+        }
         // A voice sample in a speaker popover never plays over the moment.
         .onReceive(NotificationCenter.default.publisher(for: .yapVoiceSampleWillPlay)) { _ in
             if player.isPlaying { player.togglePlayPause() }
@@ -575,10 +600,14 @@ struct AmbientTimelineView: View {
             $lightboxPhoto, store: store, previews: store.ambientPreview?.photoImages ?? [:], unlocked: unlockedSession,
             selected: { selectedVisual })
         .onChange(of: store.ambientSyncedMedia) { _, photos in
+            advanceDayIfNeeded()
             // A photo that was forgotten, or belongs to a moment locked again, closes if open.
             if let open = lightboxPhoto, store.ambientPreview == nil, !photos.contains(where: { $0.id == open.id }) {
                 lightboxPhoto = nil
             }
+        }
+        .onChange(of: attachmentsModel.revision) { _, _ in
+            advanceDayIfNeeded()
         }
     }
 

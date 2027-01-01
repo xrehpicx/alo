@@ -453,6 +453,68 @@ final class YapTypingLearningTests: XCTestCase {
         XCTAssertEqual(model.glideCorrections(forPredicted: ["put", "pit"]), [])
     }
 
+    func testCloseCallSwipeOffersOneTapRunnerUpAndDoesNotTrainUntilSwapped() {
+        // Untouched low-confidence guess must not reinforce itself into the personal model.
+        let untouched = harness("I'm ")
+        untouched.advance(0.3)
+        untouched.coordinator.handleGlide(candidates: ["find", "fine"], isConfident: false, now: untouched.now)
+        XCTAssertNil(untouched.coordinator.pinnedQuickType, "next-word slots stay free")
+        XCTAssertEqual(untouched.coordinator.quickType.verbatim?.text, "fine")
+        XCTAssertEqual(untouched.coordinator.quickType.verbatim?.kind, .glide)
+        untouched.type(" today ")
+        untouched.coordinator.handleDisappear()
+        XCTAssertEqual(model.weight(of: "find"), 0, "low-confidence untouched guess is not reinforced")
+
+        // 1-tap swap replaces in place without Backspace and teaches the correction.
+        let swapped = harness("I'm ")
+        swapped.advance(0.3)
+        swapped.coordinator.handleGlide(candidates: ["find", "fine"], isConfident: false, now: swapped.now)
+        swapped.coordinator.handleHostCallback(now: swapped.now + 0.01)
+        XCTAssertEqual(swapped.coordinator.quickType.verbatim?.text, "fine")
+        let swapResult = swapped.coordinator.handleSuggestionTap(slot: 0, now: swapped.now + 0.1)
+        XCTAssertEqual(swapResult.events, [.glideReplaced])
+        XCTAssertEqual(swapped.text, "I'm fine")
+        XCTAssertNotEqual(swapped.coordinator.quickType.verbatim?.kind, .glide)
+        swapped.coordinator.handleDisappear()
+        XCTAssertEqual(model.weight(of: "fine"), 1, accuracy: 0.01)
+        XCTAssertEqual(model.glideCorrections(forPredicted: ["find"]).map(\.intended), ["fine"])
+    }
+
+    func testRejectedSwipeIsPromotedOnImmediateReswipeAndClearedByPrivacyLock() {
+        let h = harness("I'm ")
+        h.advance(0.3)
+        h.coordinator.handleGlide(candidates: ["find", "fine"], isConfident: false, now: h.now)
+        h.backspace()
+        XCTAssertEqual(h.text, "I'm ")
+        XCTAssertEqual(h.coordinator.recentlyRejectedGlideWords, ["find"])
+
+        // Immediate re-swipe promotes the runner-up instead of repeating the rejected word.
+        h.advance(0.2)
+        h.coordinator.handleGlide(candidates: ["find", "fine"], isConfident: false, now: h.now)
+        XCTAssertEqual(h.text, "I'm fine")
+
+        // Privacy Lock clears rejection memory immediately and fails closed.
+        h.backspace()
+        XCTAssertFalse(h.coordinator.recentlyRejectedGlideWords.isEmpty)
+        model.isPrivacyLocked = true
+        h.coordinator.isPrivacyLocked = true
+        XCTAssertTrue(h.coordinator.recentlyRejectedGlideWords.isEmpty)
+        h.coordinator.forgetSuggestions()
+        XCTAssertTrue(h.coordinator.rememberedText.isEmpty)
+        model.isPrivacyLocked = false
+    }
+
+    func testAloLogoRendererAvoidsExtensionUnsafeCanvasFilters() throws {
+        let commandBar = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Shared/Keyboard/YapCommandBarViews.swift")
+        let source = try String(contentsOf: commandBar, encoding: .utf8)
+        XCTAssertFalse(source.contains("context.drawLayer"), "Canvas drawLayer renders blank in YapKeyboard.appex")
+        XCTAssertFalse(source.contains(".addFilter("), "Canvas addFilter renders blank in YapKeyboard.appex")
+    }
+
     // MARK: Autocorrection
 
     func testACorrectionRefusedTwiceIsNotMadeAgain() {

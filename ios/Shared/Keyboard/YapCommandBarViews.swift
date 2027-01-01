@@ -487,6 +487,21 @@ enum YapAloCurveRenderer {
             StrokeStyle(lineWidth: width, lineCap: .round, lineJoin: .round)
         }
 
+        // Extension-safe direct drawing helpers: avoid offscreen transparency layers and
+        // CoreImage blur/shadow filters inside `Canvas`, which can render blank inside
+        // `UIInputViewController` keyboard extension hosts.
+        func shiftedContext(dx: CGFloat, dy: CGFloat) -> GraphicsContext {
+            var copy = context
+            copy.translateBy(x: dx, y: dy)
+            return copy
+        }
+
+        func drawSoftDropShadow(color: Color, dx: CGFloat = 0, dy: CGFloat, widthScale: CGFloat = 1.06) {
+            let shadowCtx = shiftedContext(dx: dx, dy: dy)
+            shadowCtx.stroke(flourish, with: .color(color), style: strokeStyle(fw * widthScale))
+            shadowCtx.stroke(lettering, with: .color(color), style: strokeStyle(lw * widthScale))
+        }
+
         let diagTL = CGPoint(x: fitted.minX + fitted.width * 0.25, y: fitted.minY + fitted.height * 0.08)
         let diagBR = CGPoint(x: fitted.minX + fitted.width * 0.65, y: fitted.maxY - fitted.height * 0.04)
         let horizL = CGPoint(x: fitted.minX, y: fitted.midY)
@@ -509,20 +524,16 @@ enum YapAloCurveRenderer {
                 .init(color: Color(red: 1.000, green: 0.420, blue: 0.439), location: 0.5),
                 .init(color: Color(red: 1.000, green: 0.490, blue: 0.455), location: 1.0),
             ])
-            context.drawLayer { layer in
-                layer.addFilter(.shadow(color: Color(red: 0.165, green: 0.110, blue: 0.478).opacity(0.28), radius: 1.6 * scale, x: 0, y: 0.9 * scale))
-                layer.stroke(flourish, with: .linearGradient(coralGrad, startPoint: tailStart, endPoint: tailEnd), style: strokeStyle(fw))
-                layer.stroke(lettering, with: .linearGradient(blueGrad, startPoint: diagTL, endPoint: diagBR), style: strokeStyle(lw))
-            }
+            drawSoftDropShadow(color: Color(red: 0.165, green: 0.110, blue: 0.478).opacity(0.22), dy: 0.9 * scale)
+            context.stroke(flourish, with: .linearGradient(coralGrad, startPoint: tailStart, endPoint: tailEnd), style: strokeStyle(fw))
+            context.stroke(lettering, with: .linearGradient(blueGrad, startPoint: diagTL, endPoint: diagBR), style: strokeStyle(lw))
             // Subtle glossy top-left bevel sheen matching alo-master-1024.
-            context.drawLayer { sheen in
-                sheen.translateBy(x: -0.22 * scale, y: -0.32 * scale)
-                sheen.stroke(
-                    lettering,
-                    with: .linearGradient(Gradient(colors: [.white.opacity(0.32), .white.opacity(0.0)]), startPoint: vertT, endPoint: vertB),
-                    style: strokeStyle(lw * 0.34)
-                )
-            }
+            let sheen = shiftedContext(dx: -0.22 * scale, dy: -0.32 * scale)
+            sheen.stroke(
+                lettering,
+                with: .linearGradient(Gradient(colors: [.white.opacity(0.32), .white.opacity(0.0)]), startPoint: vertT, endPoint: vertB),
+                style: strokeStyle(lw * 0.34)
+            )
 
         case .glass3D:
             // Translucent sculpted 3D liquid glass with frost core, bright directional specular tube & lower caustic rim.
@@ -537,34 +548,28 @@ enum YapAloCurveRenderer {
                 .init(color: Color(red: 1.00, green: 0.72, blue: 0.68).opacity(0.84), location: 1.0),
             ])
             // Colored refraction drop shadow underneath.
-            context.drawLayer { shadow in
-                shadow.addFilter(.shadow(color: Color(red: 0.14, green: 0.28, blue: 0.72).opacity(0.34), radius: 2.0 * scale, x: 0.3 * scale, y: 1.3 * scale))
-                shadow.stroke(flourish, with: .color(Color(red: 0.98, green: 0.45, blue: 0.55).opacity(0.28)), style: strokeStyle(fw * 1.12))
-                shadow.stroke(lettering, with: .color(Color(red: 0.56, green: 0.78, blue: 1.00).opacity(0.28)), style: strokeStyle(lw * 1.12))
-            }
+            let shadow = shiftedContext(dx: 0.3 * scale, dy: 1.15 * scale)
+            shadow.stroke(flourish, with: .color(Color(red: 0.98, green: 0.45, blue: 0.55).opacity(0.24)), style: strokeStyle(fw * 1.12))
+            shadow.stroke(lettering, with: .color(Color(red: 0.14, green: 0.28, blue: 0.72).opacity(0.26)), style: strokeStyle(lw * 1.12))
             // Frosted translucent glass body.
             context.stroke(flourish, with: .linearGradient(glassCoral, startPoint: tailStart, endPoint: tailEnd), style: strokeStyle(fw))
             context.stroke(lettering, with: .linearGradient(glassBlue, startPoint: diagTL, endPoint: diagBR), style: strokeStyle(lw))
             // Lower refractive caustic edge.
-            context.drawLayer { rim in
-                rim.translateBy(x: 0.25 * scale, y: 0.32 * scale)
-                rim.stroke(flourish, with: .color(Color(red: 1.00, green: 0.88, blue: 0.86).opacity(0.45)), style: strokeStyle(fw * 0.22))
-                rim.stroke(lettering, with: .color(Color(red: 0.72, green: 0.91, blue: 1.00).opacity(0.50)), style: strokeStyle(lw * 0.22))
-            }
+            let rim = shiftedContext(dx: 0.25 * scale, dy: 0.32 * scale)
+            rim.stroke(flourish, with: .color(Color(red: 1.00, green: 0.88, blue: 0.86).opacity(0.45)), style: strokeStyle(fw * 0.22))
+            rim.stroke(lettering, with: .color(Color(red: 0.72, green: 0.91, blue: 1.00).opacity(0.50)), style: strokeStyle(lw * 0.22))
             // Crisp top-left glass specular highlight tube.
-            context.drawLayer { spec in
-                spec.translateBy(x: -0.34 * scale, y: -0.42 * scale)
-                spec.stroke(
-                    flourish,
-                    with: .linearGradient(Gradient(colors: [.white.opacity(0.92), .white.opacity(0.20)]), startPoint: tailEnd, endPoint: tailStart),
-                    style: strokeStyle(fw * 0.30)
-                )
-                spec.stroke(
-                    lettering,
-                    with: .linearGradient(Gradient(colors: [.white.opacity(0.95), .white.opacity(0.22)]), startPoint: vertT, endPoint: vertB),
-                    style: strokeStyle(lw * 0.32)
-                )
-            }
+            let spec = shiftedContext(dx: -0.34 * scale, dy: -0.42 * scale)
+            spec.stroke(
+                flourish,
+                with: .linearGradient(Gradient(colors: [.white.opacity(0.92), .white.opacity(0.20)]), startPoint: tailEnd, endPoint: tailStart),
+                style: strokeStyle(fw * 0.30)
+            )
+            spec.stroke(
+                lettering,
+                with: .linearGradient(Gradient(colors: [.white.opacity(0.95), .white.opacity(0.22)]), startPoint: vertT, endPoint: vertB),
+                style: strokeStyle(lw * 0.32)
+            )
 
         case .liquidChrome:
             // High-contrast mirror-polished chrome with crisp horizon reflection band & rose-silver tail.
@@ -581,18 +586,14 @@ enum YapAloCurveRenderer {
                 .init(color: Color(red: 0.56, green: 0.20, blue: 0.32), location: 0.65),
                 .init(color: Color(red: 1.00, green: 0.84, blue: 0.86), location: 1.00),
             ])
-            context.drawLayer { layer in
-                layer.addFilter(.shadow(color: .black.opacity(0.32), radius: 1.4 * scale, x: 0, y: 0.9 * scale))
-                layer.stroke(flourish, with: .color(Color(red: 0.35, green: 0.20, blue: 0.26).opacity(0.45)), style: strokeStyle(fw * 1.08))
-                layer.stroke(lettering, with: .color(Color(red: 0.20, green: 0.24, blue: 0.31).opacity(0.45)), style: strokeStyle(lw * 1.08))
-                layer.stroke(flourish, with: .linearGradient(chromeTail, startPoint: vertT, endPoint: vertB), style: strokeStyle(fw))
-                layer.stroke(lettering, with: .linearGradient(chromeBody, startPoint: vertT, endPoint: vertB), style: strokeStyle(lw))
-            }
-            context.drawLayer { glint in
-                glint.translateBy(x: -0.28 * scale, y: -0.36 * scale)
-                glint.stroke(lettering, with: .color(.white.opacity(0.88)), style: strokeStyle(lw * 0.22))
-                glint.stroke(flourish, with: .color(.white.opacity(0.80)), style: strokeStyle(fw * 0.22))
-            }
+            drawSoftDropShadow(color: .black.opacity(0.26), dy: 0.9 * scale, widthScale: 1.08)
+            context.stroke(flourish, with: .color(Color(red: 0.35, green: 0.20, blue: 0.26).opacity(0.45)), style: strokeStyle(fw * 1.08))
+            context.stroke(lettering, with: .color(Color(red: 0.20, green: 0.24, blue: 0.31).opacity(0.45)), style: strokeStyle(lw * 1.08))
+            context.stroke(flourish, with: .linearGradient(chromeTail, startPoint: vertT, endPoint: vertB), style: strokeStyle(fw))
+            context.stroke(lettering, with: .linearGradient(chromeBody, startPoint: vertT, endPoint: vertB), style: strokeStyle(lw))
+            let glint = shiftedContext(dx: -0.28 * scale, dy: -0.36 * scale)
+            glint.stroke(lettering, with: .color(.white.opacity(0.88)), style: strokeStyle(lw * 0.22))
+            glint.stroke(flourish, with: .color(.white.opacity(0.80)), style: strokeStyle(fw * 0.22))
 
         case .themeAdaptive:
             let ink = isPrivateMode ? Color(uiColor: UIColor(YapKeyboardTheme.privateMode.action.fill)) : themeInk
@@ -601,7 +602,7 @@ enum YapAloCurveRenderer {
             context.stroke(lettering, with: .color(ink), style: strokeStyle(lw))
 
         case .neonPulse:
-            // Triple-layer neon glow: soft bloom aura + saturated electric tube + hot plasma filament.
+            // Triple-layer neon glow: soft layered bloom aura + saturated electric tube + hot plasma filament.
             let neonMain = Gradient(stops: [
                 .init(color: Color(red: 0.08, green: 0.82, blue: 1.00), location: 0.0),
                 .init(color: Color(red: 0.25, green: 0.50, blue: 1.00), location: 0.52),
@@ -611,11 +612,10 @@ enum YapAloCurveRenderer {
                 .init(color: Color(red: 1.00, green: 0.24, blue: 0.52), location: 0.0),
                 .init(color: Color(red: 1.00, green: 0.52, blue: 0.60), location: 1.0),
             ])
-            context.drawLayer { bloom in
-                bloom.addFilter(.blur(radius: 2.8 * scale))
-                bloom.stroke(flourish, with: .color(Color(red: 1.00, green: 0.28, blue: 0.52).opacity(0.55)), style: strokeStyle(fw * 1.45))
-                bloom.stroke(lettering, with: .color(Color(red: 0.14, green: 0.72, blue: 1.00).opacity(0.52)), style: strokeStyle(lw * 1.45))
-            }
+            context.stroke(flourish, with: .color(Color(red: 1.00, green: 0.28, blue: 0.52).opacity(0.16)), style: strokeStyle(fw * 2.15))
+            context.stroke(lettering, with: .color(Color(red: 0.14, green: 0.72, blue: 1.00).opacity(0.16)), style: strokeStyle(lw * 2.15))
+            context.stroke(flourish, with: .color(Color(red: 1.00, green: 0.28, blue: 0.52).opacity(0.32)), style: strokeStyle(fw * 1.55))
+            context.stroke(lettering, with: .color(Color(red: 0.14, green: 0.72, blue: 1.00).opacity(0.30)), style: strokeStyle(lw * 1.55))
             context.stroke(flourish, with: .linearGradient(neonTail, startPoint: tailStart, endPoint: tailEnd), style: strokeStyle(fw))
             context.stroke(lettering, with: .linearGradient(neonMain, startPoint: horizL, endPoint: horizR), style: strokeStyle(lw))
             context.stroke(flourish, with: .color(.white.opacity(0.82)), style: strokeStyle(fw * 0.28))
@@ -634,15 +634,11 @@ enum YapAloCurveRenderer {
                 .init(color: Color(red: 0.92, green: 0.42, blue: 0.20), location: 0.55),
                 .init(color: Color(red: 0.72, green: 0.24, blue: 0.12), location: 1.0),
             ])
-            context.drawLayer { layer in
-                layer.addFilter(.shadow(color: Color(red: 0.30, green: 0.14, blue: 0.02).opacity(0.34), radius: 1.5 * scale, x: 0, y: 1.0 * scale))
-                layer.stroke(flourish, with: .linearGradient(copperTail, startPoint: tailStart, endPoint: tailEnd), style: strokeStyle(fw))
-                layer.stroke(lettering, with: .linearGradient(goldBody, startPoint: diagTL, endPoint: diagBR), style: strokeStyle(lw))
-            }
-            context.drawLayer { rim in
-                rim.translateBy(x: -0.24 * scale, y: -0.34 * scale)
-                rim.stroke(lettering, with: .color(Color(red: 1.00, green: 0.98, blue: 0.82).opacity(0.75)), style: strokeStyle(lw * 0.26))
-            }
+            drawSoftDropShadow(color: Color(red: 0.30, green: 0.14, blue: 0.02).opacity(0.28), dy: 1.0 * scale)
+            context.stroke(flourish, with: .linearGradient(copperTail, startPoint: tailStart, endPoint: tailEnd), style: strokeStyle(fw))
+            context.stroke(lettering, with: .linearGradient(goldBody, startPoint: diagTL, endPoint: diagBR), style: strokeStyle(lw))
+            let rim = shiftedContext(dx: -0.24 * scale, dy: -0.34 * scale)
+            rim.stroke(lettering, with: .color(Color(red: 1.00, green: 0.98, blue: 0.82).opacity(0.75)), style: strokeStyle(lw * 0.26))
 
         case .sunsetAura:
             // Warm tangerine -> coral-magenta -> royal violet gradient with sunlit gold tail.
@@ -655,15 +651,11 @@ enum YapAloCurveRenderer {
                 .init(color: Color(red: 1.00, green: 0.86, blue: 0.30), location: 0.0),
                 .init(color: Color(red: 1.00, green: 0.56, blue: 0.20), location: 1.0),
             ])
-            context.drawLayer { layer in
-                layer.addFilter(.shadow(color: Color(red: 0.36, green: 0.10, blue: 0.48).opacity(0.28), radius: 1.6 * scale, x: 0, y: 0.9 * scale))
-                layer.stroke(flourish, with: .linearGradient(sunTail, startPoint: tailStart, endPoint: tailEnd), style: strokeStyle(fw))
-                layer.stroke(lettering, with: .linearGradient(sunsetBody, startPoint: horizL, endPoint: horizR), style: strokeStyle(lw))
-            }
-            context.drawLayer { sheen in
-                sheen.translateBy(x: -0.22 * scale, y: -0.30 * scale)
-                sheen.stroke(lettering, with: .color(Color(red: 1.00, green: 0.96, blue: 0.90).opacity(0.32)), style: strokeStyle(lw * 0.28))
-            }
+            drawSoftDropShadow(color: Color(red: 0.36, green: 0.10, blue: 0.48).opacity(0.24), dy: 0.9 * scale)
+            context.stroke(flourish, with: .linearGradient(sunTail, startPoint: tailStart, endPoint: tailEnd), style: strokeStyle(fw))
+            context.stroke(lettering, with: .linearGradient(sunsetBody, startPoint: horizL, endPoint: horizR), style: strokeStyle(lw))
+            let sheen = shiftedContext(dx: -0.22 * scale, dy: -0.30 * scale)
+            sheen.stroke(lettering, with: .color(Color(red: 1.00, green: 0.96, blue: 0.90).opacity(0.32)), style: strokeStyle(lw * 0.28))
 
         case .aurora:
             // Iridescent northern lights emerald -> cyan -> indigo with luminous orchid flourish.
@@ -676,25 +668,19 @@ enum YapAloCurveRenderer {
                 .init(color: Color(red: 0.94, green: 0.64, blue: 0.99), location: 0.0),
                 .init(color: Color(red: 0.94, green: 0.30, blue: 0.66), location: 1.0),
             ])
-            context.drawLayer { layer in
-                layer.addFilter(.shadow(color: Color(red: 0.04, green: 0.26, blue: 0.36).opacity(0.28), radius: 1.6 * scale, x: 0, y: 0.9 * scale))
-                layer.stroke(flourish, with: .linearGradient(orchidTail, startPoint: tailStart, endPoint: tailEnd), style: strokeStyle(fw))
-                layer.stroke(lettering, with: .linearGradient(auroraBody, startPoint: horizL, endPoint: horizR), style: strokeStyle(lw))
-            }
-            context.drawLayer { sheen in
-                sheen.translateBy(x: -0.22 * scale, y: -0.30 * scale)
-                sheen.stroke(lettering, with: .color(Color(red: 0.90, green: 1.00, blue: 1.00).opacity(0.40)), style: strokeStyle(lw * 0.26))
-            }
+            drawSoftDropShadow(color: Color(red: 0.04, green: 0.26, blue: 0.36).opacity(0.24), dy: 0.9 * scale)
+            context.stroke(flourish, with: .linearGradient(orchidTail, startPoint: tailStart, endPoint: tailEnd), style: strokeStyle(fw))
+            context.stroke(lettering, with: .linearGradient(auroraBody, startPoint: horizL, endPoint: horizR), style: strokeStyle(lw))
+            let sheen = shiftedContext(dx: -0.22 * scale, dy: -0.30 * scale)
+            sheen.stroke(lettering, with: .color(Color(red: 0.90, green: 1.00, blue: 1.00).opacity(0.40)), style: strokeStyle(lw * 0.26))
 
         case .obsidianInk:
             // Sculpted architectural monochrome ink with subtle satin highlight ridge.
             let ink = isPrivateMode ? Color(uiColor: UIColor(YapKeyboardTheme.privateMode.action.fill)) : themeInk
             context.stroke(flourish, with: .color(ink.opacity(0.56)), style: strokeStyle(fw))
             context.stroke(lettering, with: .color(ink), style: strokeStyle(lw))
-            context.drawLayer { sheen in
-                sheen.translateBy(x: -0.22 * scale, y: -0.30 * scale)
-                sheen.stroke(lettering, with: .color(.white.opacity(0.20)), style: strokeStyle(lw * 0.24))
-            }
+            let sheen = shiftedContext(dx: -0.22 * scale, dy: -0.30 * scale)
+            sheen.stroke(lettering, with: .color(.white.opacity(0.20)), style: strokeStyle(lw * 0.24))
         }
     }
 

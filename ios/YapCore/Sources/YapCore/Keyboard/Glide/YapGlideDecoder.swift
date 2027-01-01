@@ -182,6 +182,20 @@ public struct YapGlideDecoder: Sendable {
     /// The most a word gains for having been put in another's place. A path drawn clearly
     /// through the other word's keys still reads as that word.
     public static let maximumCorrectionBonus = 2.4
+    /// Minimum score lead over the runner-up for a swipe to be treated as confident.
+    /// Below this margin, the swipe is a close call: we keep the runner-up one tap away
+    /// in the suggestion bar and avoid reinforcing an untouched guess into the personal model.
+    public static let confidentScoreMargin = 0.50
+    /// Penalty applied to a word the user just deleted with Backspace when they immediately
+    /// re-swipe at the same spot, so the runner-up wins instead of repeating the mistake.
+    public static let rejectedWordPenalty = 1.4
+
+    /// Whether the leading candidate beat the runner-up by enough margin to treat the swipe
+    /// as confident. A single candidate is always confident.
+    public static func isConfident(_ candidates: [YapGlideCandidate]) -> Bool {
+        guard candidates.count >= 2 else { return true }
+        return (candidates[0].score - candidates[1].score) >= confidentScoreMargin
+    }
     /// How far behind the word that went in another may be and still be offered beside it,
     /// for a word of this `YapGlideLexicon.prior`. An everyday word is worth offering for a
     /// path that only leans its way. A rare one has to fit nearly as well as the word that
@@ -207,11 +221,14 @@ public struct YapGlideDecoder: Sendable {
     ///   - path: Where the finger went, in the keyboard view's points.
     ///   - previousWord: The word before the cursor, if it is known: a word that usually
     ///     follows it is preferred a little.
+    ///   - suppressedWords: Lowercased/normalized words just rejected via Backspace at this
+    ///     cursor position; demoted on an immediate re-swipe so a runner-up can win.
     ///   - limit: The most candidates to return.
     public func decode(
         path: [CGPoint],
         geometry: YapGlideKeyboardGeometry,
         previousWord: String? = nil,
+        suppressedWords: Set<String> = [],
         limit: Int = 3
     ) -> [YapGlideCandidate] {
         guard limit > 0 else { return [] }
@@ -241,6 +258,17 @@ public struct YapGlideDecoder: Sendable {
         Self.sort(&results)
         if let personalization {
             Self.personalize(&results, with: personalization, previousWord: previousWord)
+        }
+        if !suppressedWords.isEmpty, results.count > 1 {
+            let normalizedSuppressed = Set(suppressedWords.map(YapKeyboardEditDistance.normalized))
+            var changed = false
+            for index in results.indices {
+                if normalizedSuppressed.contains(YapKeyboardEditDistance.normalized(results[index].word)) {
+                    results[index].score -= Self.rejectedWordPenalty
+                    changed = true
+                }
+            }
+            if changed { Self.sort(&results) }
         }
         var unique: [YapGlideCandidate] = []
         var seen = Set<String>()

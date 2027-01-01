@@ -211,6 +211,7 @@ public final class YapKeyDeckSurfaceView: UIView {
         session.onVoiceLevelChange = { [weak self] in self?.voiceLevelDidChange() }
         session.onReedBarYield = { [weak self] yields in self?.reedView?.yieldsBar = yields }
         session.onGlideRead = { [weak self] anchors in self?.overlay?.bloom(anchors) }
+        session.onGlideLanding = { [weak self] point in self?.overlay?.flashLanding(at: point) }
         session.reed.onPostureChange = { [weak self] in self?.syncReed() }
         session.studio.onControlChange = { [weak self] in self?.controlDidChange() }
         session.studio.onWearChange = { [weak self] in self?.redraw() }
@@ -972,7 +973,7 @@ public final class YapKeyDeckSurfaceView: UIView {
                 overlay?.endTrail()
                 // The layout the finger drew on: a glide never changes the layer.
                 if session.glide(points: points, snapshot: arbiter.snapshot, now: now) {
-                    session.feedback.glideCommitted()
+                    session.feedback.glideCommitted(confident: session.lastGlideWasConfident)
                 } else {
                     session.feedback.glideCancelled()
                     // No word runs that way. The key the finger lifted on is typed, as a

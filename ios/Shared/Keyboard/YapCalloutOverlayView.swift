@@ -873,6 +873,40 @@ public final class YapCalloutOverlayView: UIView {
         }
     }
 
+    /// Brief 120 ms landing ring where the swipe's final letter landed so the thumb gets
+    /// instant visual confirmation of the endpoint (e.g. `E` vs `D`).
+    func flashLanding(at point: CGPoint) {
+        guard !palette.accessibility.reduceMotion, point.x.isFinite, point.y.isFinite else { return }
+        let ring: CAShapeLayer
+        if let existing = nodes.first {
+            ring = existing
+        } else {
+            let made = CAShapeLayer()
+            made.path = CGPath(ellipseIn: CGRect(x: -7, y: -7, width: 14, height: 14), transform: nil)
+            made.fillColor = nil
+            made.lineWidth = 1.5
+            made.opacity = 0
+            made.actions = ["position": NSNull(), "strokeColor": NSNull(), "opacity": NSNull()]
+            layer.insertSublayer(made, at: 0)
+            nodes.append(made)
+            ring = made
+        }
+        ring.position = point
+        ring.strokeColor = palette.glideTrailFill.withAlphaComponent(0.9).cgColor
+        ring.removeAllAnimations()
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = 0.65
+        fade.toValue = 0
+        let grow = CABasicAnimation(keyPath: "transform.scale")
+        grow.fromValue = 0.8
+        grow.toValue = 1.85
+        let group = CAAnimationGroup()
+        group.animations = [fade, grow]
+        group.duration = 0.14
+        group.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        ring.add(group, forKey: "yap.landing")
+    }
+
     // MARK: The radial key
 
     @MainActor

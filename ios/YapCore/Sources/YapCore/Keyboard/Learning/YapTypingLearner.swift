@@ -17,6 +17,10 @@ final class YapHeldWords: @unchecked Sendable {
         var touches: [Touch]
         /// What a swipe was read as, if it was swiped.
         var swipedAs: String?
+        /// Whether this word should be credited to the user's personal unigram/bigram model.
+        /// False for low-confidence untouched swipes so close-call guesses don't reinforce
+        /// themselves in a feedback loop; flipped to true as soon as the user confirms or swaps it.
+        var learnsWord = true
         /// Autocorrect made it of something else.
         var isCorrected = false
         /// Swipes taken back just before it, which it is the right reading of.
@@ -241,13 +245,15 @@ struct YapTypingLearner {
 
     /// - Parameter text: The text before the word, with the space that went in first.
     mutating func swiped(
-        _ word: String, after text: String, startsAtFieldStart: Bool, isCapsLockActive: Bool, traits: YapTextFieldTraits
+        _ word: String, after text: String, startsAtFieldStart: Bool, isCapsLockActive: Bool,
+        traits: YapTextFieldTraits, isConfident: Bool = true
     ) {
         guard isListening() else { return }
         wordBroken()
         hold(
             word, after: text, startsAtFieldStart: startsAtFieldStart,
-            isCapsLockActive: isCapsLockActive, traits: traits, swipedAs: word
+            isCapsLockActive: isCapsLockActive, traits: traits, swipedAs: word,
+            learnsWord: isConfident
         )
     }
 
@@ -262,7 +268,8 @@ struct YapTypingLearner {
         guard let reading = refusedSwipes.last else { return }
         hold(
             word, after: text, startsAtFieldStart: startsAtFieldStart,
-            isCapsLockActive: isCapsLockActive, traits: traits, swipedAs: reading
+            isCapsLockActive: isCapsLockActive, traits: traits, swipedAs: reading,
+            learnsWord: true
         )
     }
 
@@ -270,6 +277,7 @@ struct YapTypingLearner {
     mutating func swipeReplaced(by word: String) {
         guard isListening(), finished?.swipedAs != nil else { return }
         finished?.word = word
+        finished?.learnsWord = true
     }
 
     /// The swiped word was taken back whole.
@@ -375,12 +383,14 @@ struct YapTypingLearner {
         guard let model, let word = finished else { return }
         finished = nil
         model.ifCurrent(epoch) {
-            model.recordWord(
-                word.word, previous: word.previous, beforePrevious: word.beforePrevious,
-                keepsSpelling: word.keepsSpelling,
-                origin: word.swipedAs != nil ? .swiped : word.isCorrected ? .corrected : .typed,
-                isSensitiveField: isSensitiveField
-            )
+            if word.learnsWord {
+                model.recordWord(
+                    word.word, previous: word.previous, beforePrevious: word.beforePrevious,
+                    keepsSpelling: word.keepsSpelling,
+                    origin: word.swipedAs != nil ? .swiped : word.isCorrected ? .corrected : .typed,
+                    isSensitiveField: isSensitiveField
+                )
+            }
             for touch in word.touches {
                 model.recordTouch(touch.drift, for: touch.letter, isSensitiveField: isSensitiveField)
             }
@@ -404,7 +414,8 @@ struct YapTypingLearner {
         traits: YapTextFieldTraits,
         touches: [Touch] = [],
         swipedAs: String? = nil,
-        isCorrected: Bool = false
+        isCorrected: Bool = false,
+        learnsWord: Bool = true
     ) {
         let last = finished
         settle()
@@ -441,6 +452,7 @@ struct YapTypingLearner {
             keepsSpelling: isCapsLockActive || isCapitalGiven,
             touches: touches,
             swipedAs: swipedAs,
+            learnsWord: learnsWord,
             isCorrected: isCorrected,
             refusedSwipes: refusedSwipes.filter { $0 != swipedAs && Self.couldBeOneSwipe($0, word, on: letterKeys) }
         )

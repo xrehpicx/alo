@@ -267,7 +267,7 @@ public final class YapKeyboardFeedbackController {
     }
 
     /// The finger lifted and its word went in.
-    func glideCommitted() { feel(ticker.committed()) }
+    func glideCommitted(confident: Bool = true) { feel(ticker.committed(confident: confident)) }
 
     /// The swipe was cancelled, or was no word.
     func glideCancelled() { ticker.cancelled() }

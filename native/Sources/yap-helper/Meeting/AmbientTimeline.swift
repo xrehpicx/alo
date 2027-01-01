@@ -247,6 +247,25 @@ enum AmbientTimelineStore {
     static let maxCueFileBytes = 8 * 1024 * 1024
     private static let iso = ISO8601DateFormatter()
 
+    /// Advances `selected` to the new calendar day across midnight when the user was viewing Today.
+    /// When the user explicitly navigated to an earlier day, preserves `selected` while updating `today`.
+    static func rolledOverDay(
+        selected: Date,
+        previousToday: Date,
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) -> (selected: Date, today: Date) {
+        let newToday = calendar.startOfDay(for: now)
+        let prevToday = calendar.startOfDay(for: previousToday)
+        guard !calendar.isDate(newToday, inSameDayAs: prevToday) else {
+            return (selected, prevToday)
+        }
+        if calendar.isDate(selected, inSameDayAs: prevToday) {
+            return (newToday, newToday)
+        }
+        return (selected, newToday)
+    }
+
     static var cuesURL: URL {
         Paths.support
             .appendingPathComponent("ambient", isDirectory: true)

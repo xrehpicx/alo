@@ -495,4 +495,31 @@ final class AmbientTimelineTests: XCTestCase {
         XCTAssertEqual(sessions.formalMeetings.map(\.id), ["standup", "review"])
         XCTAssertEqual(sessions.ambientMoments.map(\.id), ["amb-1", "amb-2"])
     }
+
+    // MARK: 5. Midnight rollover
+
+    func testRolledOverDayAdvancesSelectedDayWhenFollowingToday() {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(secondsFromGMT: 0)!
+        let dec31 = cal.date(from: DateComponents(year: 2026, month: 12, day: 31, hour: 0, minute: 0))!
+        let dec31Late = cal.date(from: DateComponents(year: 2026, month: 12, day: 31, hour: 23, minute: 58))!
+        let jan1Early = cal.date(from: DateComponents(year: 2027, month: 1, day: 1, hour: 0, minute: 2))!
+        let jan1Start = cal.startOfDay(for: jan1Early)
+        let dec30 = cal.date(from: DateComponents(year: 2026, month: 12, day: 30, hour: 0, minute: 0))!
+
+        // Same day: unchanged.
+        let sameDay = AmbientTimelineStore.rolledOverDay(selected: dec31, previousToday: dec31, now: dec31Late, calendar: cal)
+        XCTAssertEqual(sameDay.selected, dec31)
+        XCTAssertEqual(sameDay.today, dec31)
+
+        // Past midnight while viewing Today: advances both selected and today to Jan 1.
+        let rolled = AmbientTimelineStore.rolledOverDay(selected: dec31, previousToday: dec31, now: jan1Early, calendar: cal)
+        XCTAssertEqual(rolled.selected, jan1Start)
+        XCTAssertEqual(rolled.today, jan1Start)
+
+        // Past midnight while explicitly browsing an earlier day: preserves selected day, updates today.
+        let browsingPast = AmbientTimelineStore.rolledOverDay(selected: dec30, previousToday: dec31, now: jan1Early, calendar: cal)
+        XCTAssertEqual(browsingPast.selected, dec30)
+        XCTAssertEqual(browsingPast.today, jan1Start)
+    }
 }
