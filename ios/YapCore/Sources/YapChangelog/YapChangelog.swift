@@ -210,6 +210,16 @@ public enum YapChangelog {
     public static let entries: [YapChangelogEntry] = [
         YapChangelogEntry(
             version: "0.1.88",
+            build: 52,
+            date: "2027-01-02",
+            headline: "Reliable alo keyboard wordmark rendering and sharper, more forgiving swipe typing.",
+            highlights: [
+                YapChangelogHighlight("Reliable alo Keyboard Wordmark", "Top-left alo keyboard wordmark now renders cleanly across all 10 styles without extension-blanking Canvas filters.", category: .keyboard),
+                YapChangelogHighlight("Smarter Swipe Typing & Quick Swap", "Improves context separation for close pairs (fine/find, mine/mind, wine/wind), adds 1-tap runner-up swap in the left bar slot on close calls, suppresses immediate re-swipe of Backspace-rejected words, gates personal learning by confidence, and adds softer close-call commit haptics with a subtle landing ring.", category: .keyboard)
+            ]
+        ),
+        YapChangelogEntry(
+            version: "0.1.88",
             build: 51,
             date: "2026-12-31",
             headline: "Optional TinyASR 75-language on-device CPU speech engine in Settings → Speech Models.",
