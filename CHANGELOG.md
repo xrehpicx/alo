@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.119 · Jan 2, 2027
+
+- **Automatic midnight rollover on the Ambient timeline (macOS):** When following Today, the Ambient timeline automatically advances past midnight so newly snapped or synced photos and moments show up immediately on the new day.
+
 ## 0.1.118 · Dec 31, 2026
 
 - **Optional TinyASR engine (75 languages):** Added Telegram's Apache-2.0 INT4 CPU speech engine under Settings → Speed & Accuracy → More models (`~35 MB` on-demand language packs for Hindi/Hinglish, Indic, CJK, Arabic, and 75 languages, plus `tinylid` auto-detect and CLI `--model tinyasr --lang`).
